@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::launcher::Account;
-use crate::launcher::orchestrate::{LaunchStatus, forget_exited};
+use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
 
 /// 「全選」勾選框的三態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,8 +69,13 @@ impl LaunchList {
         self.running = names;
     }
 
-    /// 記下某帳號的啟動進度。
+    /// 記下某帳號的啟動進度；平台被更正時先改帳號，存檔後重載才認得這筆訊息。
     pub fn set_status(&mut self, id: &str, status: LaunchStatus) {
+        if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = &status
+            && let Some(account) = self.accounts.iter_mut().find(|a| a.id == id)
+        {
+            account.kind = *kind;
+        }
         self.statuses.insert(id.to_owned(), status);
     }
 
@@ -447,5 +452,16 @@ mod tests {
         state.forget_batch();
         state.set_status("a", LaunchStatus::Opened);
         assert_eq!(state.settle(), None);
+    }
+
+    #[test]
+    fn kind_correction_updates_the_account_and_keeps_its_message() {
+        let mut state = LaunchList::new(three(), &[]);
+        let corrected = LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam));
+        state.set_status("a", corrected.clone());
+        assert_eq!(state.accounts()[0].kind, AccountKind::Steam);
+        let reloaded = state.accounts().to_vec();
+        state.set_accounts(reloaded, &[]);
+        assert_eq!(state.status("a"), Some(&corrected));
     }
 }

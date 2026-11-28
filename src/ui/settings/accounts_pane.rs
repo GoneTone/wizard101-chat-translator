@@ -22,7 +22,7 @@ use crate::config::services::new_id;
 use crate::i18n::t;
 use crate::launcher::accounts::{self, Account, launch_auto_close, set_launch_auto_close};
 use crate::launcher::install::{Install, InstallSource, installs_with, is_valid_install};
-use crate::launcher::orchestrate::{LaunchStatus, forget_exited};
+use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
 use crate::launcher::patch::PatchStatus;
 use crate::launcher::running::RUNNING_REFRESH_SECS;
 use crate::logs::log;
@@ -155,6 +155,11 @@ impl AccountsPane {
                 self.scanning = false;
             }
             SettingsEvent::LaunchStatus { id, status } => {
+                if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status
+                    && let Some(account) = self.accounts.iter_mut().find(|a| a.id == *id)
+                {
+                    account.kind = *kind;
+                }
                 self.statuses.insert(id.clone(), status.clone());
             }
             SettingsEvent::PatchStatus { source, status } => {

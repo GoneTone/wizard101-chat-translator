@@ -480,3 +480,20 @@ fn auto_close_changed_in_the_launch_window_shows_without_unsaved_changes() {
     assert!(!h.state().win.has_unsaved());
     assert_eq!(saved_cfg(&mut h)["launch_auto_close"], json!(false));
 }
+
+#[test]
+fn kind_correction_updates_the_badge_without_unsaved_changes() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    launch_status(
+        &mut h,
+        "a",
+        LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam)),
+    );
+    assert!(has_label(
+        &h,
+        &card_label("alice", &[tr("accounts.kind_steam")])
+    ));
+    assert!(has_label(&h, &tr("launch.kind_corrected")));
+    assert!(!h.state().win.has_unsaved());
+    assert_eq!(stored(&saved_cfg(&mut h))[0].kind, AccountKind::Steam);
+}

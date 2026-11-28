@@ -35,6 +35,7 @@ use crate::config::{AdvancedText, Config, default_config, parse_advanced, py};
 use crate::i18n::{current_language, language_name, set_language, t};
 use crate::launcher::accounts;
 use crate::launcher::install::InstallSource;
+use crate::launcher::orchestrate::{Failure, LaunchStatus};
 use crate::launcher::patch::PatchStatus;
 use crate::local::Snapshot;
 use crate::local::fit::{Fit, combined_fit};
@@ -233,8 +234,14 @@ impl SettingsWindow {
             }
             SettingsEvent::InstallsDetected { .. }
             | SettingsEvent::RunningAccounts { .. }
-            | SettingsEvent::LaunchStatus { .. }
             | SettingsEvent::PatchStatus { .. } => self.accounts.apply(event),
+            // 平台更正已由 app_main 寫進設定檔：草稿與「上次存下的值」一起改，不算未存的變更
+            SettingsEvent::LaunchStatus { id, status } => {
+                self.accounts.apply(event);
+                if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status {
+                    accounts::correct_kind(&mut self.saved, id, *kind);
+                }
+            }
             // 另一個視窗已存檔：草稿與「上次存下的值」一起換，不算未存的變更
             SettingsEvent::LaunchAutoClose(on) => {
                 self.accounts.set_auto_close(*on);
