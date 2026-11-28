@@ -122,14 +122,14 @@ pub fn scan_running() -> RunningScan {
         }
     }
     // 設定頁會定時輪詢，只在清單變動時記錄
-    static LAST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
     let mut last = lock(&LAST);
-    if last.as_ref() != Some(&names) {
+    if last.as_ref() != Some(&(names.clone(), incomplete)) {
         log(format!(
             "[launch] {} running account(s), incomplete={incomplete}",
             names.len()
         ));
-        *last = Some(names.clone());
+        *last = Some((names.clone(), incomplete));
     }
     RunningScan { names, incomplete }
 }

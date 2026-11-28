@@ -36,6 +36,7 @@ use wizard101_chat_translator::ui::fonts_egui;
 use wizard101_chat_translator::ui::overlay::frame::Frame;
 use wizard101_chat_translator::ui::release_notes_host::ReleaseNotesHost;
 use wizard101_chat_translator::ui::settings::env::{SettingsEnv, SettingsEvent};
+use wizard101_chat_translator::ui::settings::launch_window::status_text as launch_status_text;
 use wizard101_chat_translator::ui::settings::patch_card::status_text;
 use wizard101_chat_translator::ui::settings::release_notes_window::NotesAction;
 use wizard101_chat_translator::ui::settings::theme;
@@ -690,6 +691,31 @@ fn launch_progress_made_before_settings_opened_gates_account_verification() {
     let question = t("accounts.confirm_verify_running", &[("name", "alice2")]);
     assert!(has_label(&h, &question));
     assert!(wired.env.verifications.borrow().is_empty());
+}
+
+#[test]
+fn finished_launches_are_not_replayed_into_settings() {
+    let _lock = language_lock();
+    i18n::set_language("en-US");
+    let mut cfg = settings_cfg();
+    store(
+        &mut cfg,
+        &[Account {
+            id: "a".into(),
+            name: "alice".into(),
+            kind: AccountKind::Official,
+            password_dpapi: encrypt_password("old").unwrap(),
+        }],
+    );
+    let (mut h, wired) = settings_app(cfg);
+    wired.poster.post(UiEvent::LaunchStatus {
+        id: "a".into(),
+        status: LaunchStatus::Opened,
+    });
+    run(&mut h);
+    open_settings(&mut h);
+    click(&mut h, Role::Tab, &tr("settings.tab.accounts"));
+    assert!(!has_label(&h, &launch_status_text(&LaunchStatus::Opened)));
 }
 
 #[test]

@@ -1061,7 +1061,7 @@ impl eframe::App for App {
     }
 }
 
-/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態與帳號啟動進度補送過去，兩邊才一致。
+/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態與進行中的帳號啟動補送過去，兩邊才一致。
 fn replay_progress(host: &mut SettingsHost, launch: &LaunchHost) {
     let mut patches = 0;
     for (source, status) in launch.patch().entries() {
@@ -1070,7 +1070,7 @@ fn replay_progress(host: &mut SettingsHost, launch: &LaunchHost) {
         patches += 1;
     }
     let mut launches = 0;
-    for (id, status) in launch.launch_statuses() {
+    for (id, status) in launch.launch_statuses().filter(|(_, s)| s.in_progress()) {
         let (id, status) = (id.to_owned(), status.clone());
         host.apply(SettingsEvent::LaunchStatus { id, status });
         launches += 1;
