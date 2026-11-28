@@ -70,11 +70,19 @@ pub fn store(cfg: &mut Config, accounts: &[Account]) {
 /// 把 id 對應帳號的平台改成 `kind` 並寫回 config；找不到或平台本來就相同回 `false`。
 pub fn correct_kind(cfg: &mut Config, id: &str, kind: AccountKind) -> bool {
     let mut accounts = stored(cfg);
+    let changed = set_kind(&mut accounts, id, kind);
+    if changed {
+        store(cfg, &accounts);
+    }
+    changed
+}
+
+/// 把 id 對應帳號的平台改成 `kind`；找不到或平台本來就相同回 `false`。
+pub fn set_kind(accounts: &mut [Account], id: &str, kind: AccountKind) -> bool {
     let Some(account) = accounts.iter_mut().find(|a| a.id == id && a.kind != kind) else {
         return false;
     };
     account.kind = kind;
-    store(cfg, &accounts);
     true
 }
 

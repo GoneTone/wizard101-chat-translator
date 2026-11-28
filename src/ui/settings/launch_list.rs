@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::launcher::Account;
 use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
+use crate::launcher::{Account, accounts};
 
 /// 「全選」勾選框的三態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,12 +69,10 @@ impl LaunchList {
         self.running = names;
     }
 
-    /// 記下某帳號的啟動進度；平台被更正時先改帳號，存檔後重載才認得這筆訊息。
+    /// 記下某帳號的啟動進度；平台更正要先改 kind 再記狀態，之後 `set_accounts` 重載才不會當成改過的帳號而丟掉訊息。
     pub fn set_status(&mut self, id: &str, status: LaunchStatus) {
-        if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = &status
-            && let Some(account) = self.accounts.iter_mut().find(|a| a.id == id)
-        {
-            account.kind = *kind;
+        if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = &status {
+            accounts::set_kind(&mut self.accounts, id, *kind);
         }
         self.statuses.insert(id.to_owned(), status);
     }

@@ -155,10 +155,8 @@ impl AccountsPane {
                 self.scanning = false;
             }
             SettingsEvent::LaunchStatus { id, status } => {
-                if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status
-                    && let Some(account) = self.accounts.iter_mut().find(|a| a.id == *id)
-                {
-                    account.kind = *kind;
+                if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status {
+                    accounts::set_kind(&mut self.accounts, id, *kind);
                 }
                 self.statuses.insert(id.clone(), status.clone());
             }
