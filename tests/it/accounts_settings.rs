@@ -177,7 +177,7 @@ fn accounts_page_lists_saved_accounts() {
         &h,
         &card_label("bob", &[tr("accounts.kind_steam")])
     ));
-    assert!(has_label(&h, &tr("accounts.steam_limit")));
+    assert!(!has_label(&h, &tr("launch.steam_limit")));
 }
 
 #[test]

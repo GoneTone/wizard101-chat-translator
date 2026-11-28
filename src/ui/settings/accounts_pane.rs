@@ -185,7 +185,7 @@ impl AccountsPane {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = theme::CARD_GAP;
             self.location_card(ui, env);
-            // 設定與說明放在清單前，帳號一多也不會被擠到最下面
+            // 設定放在清單前，帳號一多也不會被擠到最下面
             card(ui, |ui| {
                 let label = t("accounts.auto_close", &[]);
                 let hint = t("accounts.auto_close_hint", &[]);
@@ -193,7 +193,6 @@ impl AccountsPane {
                     toggle(ui, &mut self.auto_close, &label);
                 });
             });
-            hint(ui, &t("accounts.steam_limit", &[]), theme::TEXT_SECONDARY);
             ui.add_space(6.0);
             ui.add(Label::new(
                 RichText::new(t("accounts.my_accounts", &[])).font(theme::bold(theme::TEXT_SIZE)),

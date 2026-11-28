@@ -139,6 +139,10 @@ pub fn show(
         .show(ui, |ui| header(ui, list, &mut actions));
     let margin = Margin::symmetric(20, LIST_PADDING);
     scroll_page(ui, "launch_window_list", margin, theme::CARD_GAP, |ui| {
+        // 放在最上面：帳號一多，放清單底下要捲到底才看得到
+        if list.accounts().iter().any(|a| a.kind == AccountKind::Steam) {
+            hint(ui, &t("launch.steam_limit", &[]), theme::TEXT_SECONDARY);
+        }
         board_card(ui, patch);
         for account in list.accounts().to_vec() {
             row(ui, list, &account, &mut actions);
