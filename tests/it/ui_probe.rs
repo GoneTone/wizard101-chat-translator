@@ -829,6 +829,7 @@ impl SettingsEnv for NoopEnv {
     fn verify_account(
         &self,
         _round: u64,
+        _id: String,
         _name: String,
         _password: Zeroizing<String>,
         _confirmed: bool,

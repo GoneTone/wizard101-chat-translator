@@ -76,6 +76,7 @@ pub trait SettingsEnv {
     fn verify_account(
         &self,
         round: u64,
+        id: String,
         name: String,
         password: Zeroizing<String>,
         confirmed: bool,
@@ -103,11 +104,6 @@ fn outcome_label(result: &Result<AccountKind, VerifyError>) -> &'static str {
         Err(VerifyError::Login(LoginError::WrongCredentials)) => "WrongCredentials",
         Err(VerifyError::Login(LoginError::Protocol(_))) => "Protocol",
     }
-}
-
-/// `names` 裡有沒有 `name`（不分 ASCII 大小寫）。
-pub fn is_running(names: &[String], name: &str) -> bool {
-    names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// `SettingsEnv` 背景工作的結果。
@@ -431,6 +427,7 @@ impl SettingsEnv for RealEnv {
     fn verify_account(
         &self,
         round: u64,
+        id: String,
         name: String,
         password: Zeroizing<String>,
         confirmed: bool,
@@ -440,8 +437,8 @@ impl SettingsEnv for RealEnv {
                 let running = if confirmed {
                     false
                 } else {
-                    match tokio::task::spawn_blocking(running::running_accounts).await {
-                        Ok(names) => is_running(&names, &name),
+                    match tokio::task::spawn_blocking(running::scan_running).await {
+                        Ok(scan) => scan.may_be_running(&name),
                         Err(e) => {
                             log(format!("[settings] running account scan failed: {e}"));
                             true
@@ -449,7 +446,9 @@ impl SettingsEnv for RealEnv {
                     }
                 };
                 let result = if running {
-                    log("[settings] account verification blocked: account is running");
+                    log(format!(
+                        "[settings] account verification blocked: account {id} may be running"
+                    ));
                     Err(VerifyError::Running)
                 } else {
                     let machine = login::machine_id();
@@ -459,7 +458,7 @@ impl SettingsEnv for RealEnv {
                 };
                 let outcome = outcome_label(&result);
                 log(format!(
-                    "[settings] account verification finished: result={outcome}"
+                    "[settings] account verification finished: account {id} result={outcome}"
                 ));
                 SettingsEvent::AccountVerified { round, result }
             },
@@ -545,13 +544,6 @@ mod tests {
 
     use super::*;
     use crate::input::dispatcher::Dispatcher;
-
-    #[test]
-    fn running_check_ignores_ascii_case() {
-        let names = vec!["Alice".to_string()];
-        assert!(is_running(&names, "alice"));
-        assert!(!is_running(&names, "alicia"));
-    }
 
     #[test]
     fn outcome_labels_carry_no_payload() {

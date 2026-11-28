@@ -297,6 +297,20 @@ fn wrong_credentials_stay_in_the_dialog() {
 }
 
 #[test]
+fn editing_a_field_clears_the_verification_error() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    save_new_carol(&mut h);
+    verified(
+        &mut h,
+        Err(VerifyError::Login(LoginError::WrongCredentials)),
+    );
+    let error = tr("launch.wrong_credentials");
+    assert!(has_label(&h, &error));
+    replace_text(&mut h, &tr("accounts.field_password"), "other");
+    assert!(!has_label(&h, &error));
+}
+
+#[test]
 fn a_running_account_asks_before_verifying() {
     let mut h = open(&two_accounts(), FakeEnv::default());
     save_new_carol(&mut h);
@@ -353,6 +367,7 @@ fn editing_the_name_verifies_with_the_saved_password() {
         .map(|(_, name, password, confirmed)| (name, password, confirmed))
         .collect();
     assert_eq!(sent, [("alice2".to_owned(), "old".to_owned(), false)]);
+    assert_eq!(*h.state().env.verified_ids.borrow(), ["a"]);
 }
 
 #[test]

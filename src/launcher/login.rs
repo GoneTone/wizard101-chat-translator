@@ -64,7 +64,7 @@ pub enum LoginError {
     Connect(String),
     /// 伺服器拒絕登入；`raw` 是伺服器回的原因原文（沒有原文時為錯誤碼），直接顯示給使用者。
     Rejected { raw: String },
-    /// 帳號類型與所用登入方式不符（官網帳號用 Steam 登入，或反之）。
+    /// 伺服器回 `AccountClientMismatch`：帳號類型與登入方式不符。
     PlatformMismatch,
     /// 帳號或密碼錯誤。
     WrongCredentials,

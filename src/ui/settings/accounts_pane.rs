@@ -24,7 +24,7 @@ use crate::launcher::accounts::{self, Account, launch_auto_close, set_launch_aut
 use crate::launcher::install::{Install, InstallSource, installs_with, is_valid_install};
 use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
 use crate::launcher::patch::PatchStatus;
-use crate::launcher::running::RUNNING_REFRESH_SECS;
+use crate::launcher::running::{RUNNING_REFRESH_SECS, is_listed};
 use crate::logs::log;
 
 enum Dialog {
@@ -317,10 +317,7 @@ impl AccountsPane {
     }
 
     fn account_card(&self, ui: &mut Ui, account: &Account) -> Option<CardAction> {
-        let running = self
-            .running
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&account.name));
+        let running = is_listed(&self.running, &account.name);
         let status = self.statuses.get(&account.id);
         let busy = running || status.is_some_and(LaunchStatus::in_progress);
         let (launch, edit, delete) = list_card(

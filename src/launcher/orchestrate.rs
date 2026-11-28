@@ -18,12 +18,13 @@ use super::install::{Install, InstallSource};
 use super::launch::{Credentials, LaunchError, build_args, select_install, spawn_client};
 use super::login::{self, LoginError, LoginOutcome};
 use super::patch::{self, PatchFailure, PatchOutcome, PatchStatus, SystemPatchEnv};
+use super::running::{self, is_listed};
 use super::steam::{self, SteamError, SteamSession};
-use super::{Account, AccountKind, SteamTicket, running};
+use super::{Account, AccountKind, SteamTicket};
 use crate::logs::log;
 use crate::util::{lock, panic_message};
 
-/// 單一帳號為什麼沒開成；介面依類型轉成文字，伺服器拒絕時直接顯示原文。
+/// 單一帳號為什麼沒開成；介面依類型轉成文字：已知原因顯示易懂的訊息，其他拒絕顯示伺服器原文。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// 存的密碼解不開（換了 Windows 使用者或設定檔被搬到別台電腦）。
@@ -65,7 +66,7 @@ pub fn forget_exited(
 ) {
     for account in accounts
         .iter()
-        .filter(|a| is_listed(before, a) && !is_listed(after, a))
+        .filter(|a| is_listed(before, &a.name) && !is_listed(after, &a.name))
     {
         if matches!(
             statuses.get(&account.id),
@@ -74,13 +75,6 @@ pub fn forget_exited(
             statuses.remove(&account.id);
         }
     }
-}
-
-/// 帳號名在不在執行中清單裡（不分大小寫）。
-fn is_listed(running: &[String], account: &Account) -> bool {
-    running
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&account.name))
 }
 
 /// 一鍵啟動用到的外部動作；測試以假實作替換。
@@ -351,7 +345,7 @@ fn prepare<'a, D: LauncherDeps>(
     installs: &'a [Install],
     running: &[String],
 ) -> Prepared<'a, D> {
-    if is_listed(running, account) {
+    if is_listed(running, &account.name) {
         return Err(LaunchStatus::SkippedRunning);
     }
     let failed = LaunchStatus::Failed;
@@ -397,7 +391,7 @@ async fn attempt<D: LauncherDeps>(
         AccountKind::Official => None,
     };
     // 等檢查或輪到 Steam 會話時，使用者可能已自行開了這個帳號
-    if is_listed(&deps.running_accounts().await, account) {
+    if is_listed(&deps.running_accounts().await, &account.name) {
         return Ok(LaunchStatus::SkippedRunning);
     }
     let ticket = match account.kind {

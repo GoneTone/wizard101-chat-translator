@@ -17,15 +17,6 @@ use crate::launcher::{Account, AccountKind};
 use crate::logs::log;
 use crate::py::pystr;
 
-/// 帳號類型的顯示名稱。
-pub(super) fn kind_label(kind: AccountKind) -> String {
-    let key = match kind {
-        AccountKind::Official => "accounts.kind_official",
-        AccountKind::Steam => "accounts.kind_steam",
-    };
-    t(key, &[])
-}
-
 /// 開著的帳號對話框；明文密碼只在這裡，丟掉對話框時連同輸入框的狀態一起清掉。刻意不實作 `Debug`。
 pub(super) struct AccountDialog {
     /// 開啟時的帳號；新增時名稱與密碼都是空的。
@@ -189,7 +180,10 @@ impl AccountDialog {
 
     fn body(&mut self, ui: &mut Ui, name_error: Option<&str>, password_error: Option<&str>) {
         form_row(ui, &t("accounts.field_name", &[]), true, |ui, label| {
-            text_field(ui, &mut self.name).labelled_by(label);
+            let field = text_field(ui, &mut self.name).labelled_by(label);
+            if field.changed() {
+                self.verify_error = None;
+            }
             if let Some(key) = name_error {
                 hint(ui, &t(key, &[]), theme::ERROR);
             }
@@ -200,6 +194,9 @@ impl AccountDialog {
             let (show, hide) = (t("button.show", &[]), t("button.hide", &[]));
             let field = secret_field(ui, &mut self.password, &mut self.revealed, &show, &hide)
                 .labelled_by(label);
+            if field.changed() {
+                self.verify_error = None;
+            }
             self.password_field = Some((ui.ctx().clone(), field.id));
             if let Some(key) = password_error {
                 hint(ui, &t(key, &[]), theme::ERROR);
@@ -278,7 +275,7 @@ impl AccountDialog {
         let round = self.verification.start();
         let name = pystr::strip(&self.name).to_owned();
         self.sent = Some(password.clone());
-        env.verify_account(round, name, password, confirmed);
+        env.verify_account(round, self.original.id.clone(), name, password, confirmed);
     }
 
     /// 帳號正在遊戲中時的確認框：繼續才登入，取消回到對話框。

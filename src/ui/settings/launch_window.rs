@@ -3,7 +3,6 @@
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Checkbox, Color32, Frame, Id, Margin, Panel, Ui, WidgetInfo};
 
-use super::account_dialog::kind_label;
 use super::launch_list::{LaunchList, SelectAll};
 use super::patch_card::{PatchBoard, board_card};
 use super::release_card::{FOOTER_MARGIN, HEADER_MARGIN, LIST_PADDING};
@@ -12,12 +11,12 @@ use super::widgets::{
     hint, list_card, primary_button, right_aligned, scroll_page, secondary_button,
 };
 use crate::i18n::t;
-use crate::launcher::Account;
 use crate::launcher::install::InstallSource;
 use crate::launcher::launch::LaunchError;
 use crate::launcher::login::{LoginError, PLATFORM_MISMATCH};
 use crate::launcher::orchestrate::{Failure, LaunchStatus};
 use crate::launcher::steam::SteamError;
+use crate::launcher::{Account, AccountKind};
 use crate::logs::log;
 
 /// 視窗要 App 做的事。
@@ -98,6 +97,15 @@ pub(crate) fn status_color(status: &LaunchStatus) -> Color32 {
 pub(super) fn status_line(ui: &mut Ui, status: &LaunchStatus) {
     ui.add_space(4.0 - ui.spacing().item_spacing.y);
     hint(ui, &status_text(status), status_color(status));
+}
+
+/// 帳號類型的顯示名稱。
+fn kind_label(kind: AccountKind) -> String {
+    let key = match kind {
+        AccountKind::Official => "accounts.kind_official",
+        AccountKind::Steam => "accounts.kind_steam",
+    };
+    t(key, &[])
 }
 
 /// 帳號列的標記：類型在前、位置固定；窄視窗截掉的是後面的執行中，〔啟動〕停用仍看得出。
