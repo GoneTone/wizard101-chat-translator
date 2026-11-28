@@ -410,7 +410,7 @@ impl App {
         &mut self.launch
     }
 
-    /// 接上一鍵啟動：啟動遊戲帳號視窗與設定頁的「啟動」、勾選與自動關窗的變動都交給 `on_launch`（「前往新增帳號」由 App 自己處理）。
+    /// 接上一鍵啟動：啟動遊戲帳號視窗的啟動、勾選與自動關窗的變動都交給 `on_launch`（「前往新增帳號」由 App 自己處理）。
     pub fn set_on_launch(&mut self, on_launch: impl FnMut(LaunchAction) + 'static) {
         self.on_launch = Box::new(on_launch);
     }

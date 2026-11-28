@@ -677,7 +677,7 @@ fn launch(
     });
 }
 
-/// 排除已在啟動中的帳號、其餘標成啟動中；啟動遊戲帳號視窗與設定頁各自記帳，重複啟動靠這裡擋。
+/// 排除已在啟動中的帳號、其餘標成啟動中；重複啟動靠這裡擋。
 fn claim(in_flight: &Mutex<HashSet<String>>, accounts: Vec<Account>) -> Vec<Account> {
     let mut busy = lock(in_flight);
     accounts
