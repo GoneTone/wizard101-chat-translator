@@ -18,18 +18,21 @@ use super::install::{Install, InstallSource};
 use super::launch::{Credentials, LaunchError, build_args, select_install, spawn_client};
 use super::login::{self, LoginError, LoginOutcome};
 use super::patch::{self, PatchFailure, PatchOutcome, PatchStatus, SystemPatchEnv};
+use super::running::{self, is_listed};
 use super::steam::{self, SteamError, SteamSession};
-use super::{Account, AccountKind, SteamTicket, running};
+use super::{Account, AccountKind, SteamTicket};
 use crate::logs::log;
 use crate::util::{lock, panic_message};
 
-/// 單一帳號為什麼沒開成；介面依類型轉成文字，伺服器拒絕時直接顯示原文。
+/// 單一帳號為什麼沒開成；介面依類型轉成文字：已知原因顯示易懂的訊息，其他拒絕顯示伺服器原文。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// 存的密碼解不開（換了 Windows 使用者或設定檔被搬到別台電腦）。
     Password,
     Steam(SteamError),
     Login(LoginError),
+    /// 官網帳號因平台不符被拒，帶更正後的平台；已寫回設定，請使用者再啟動一次。
+    KindCorrected(AccountKind),
     Launch(LaunchError),
     /// 安裝沒通過更新檢查而未啟動；原因只顯示在該安裝的狀態。
     Patch,
@@ -63,7 +66,7 @@ pub fn forget_exited(
 ) {
     for account in accounts
         .iter()
-        .filter(|a| is_listed(before, a) && !is_listed(after, a))
+        .filter(|a| is_listed(before, &a.name) && !is_listed(after, &a.name))
     {
         if matches!(
             statuses.get(&account.id),
@@ -72,13 +75,6 @@ pub fn forget_exited(
             statuses.remove(&account.id);
         }
     }
-}
-
-/// 帳號名在不在執行中清單裡（不分大小寫）。
-fn is_listed(running: &[String], account: &Account) -> bool {
-    running
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&account.name))
 }
 
 /// 一鍵啟動用到的外部動作；測試以假實作替換。
@@ -349,7 +345,7 @@ fn prepare<'a, D: LauncherDeps>(
     installs: &'a [Install],
     running: &[String],
 ) -> Prepared<'a, D> {
-    if is_listed(running, account) {
+    if is_listed(running, &account.name) {
         return Err(LaunchStatus::SkippedRunning);
     }
     let failed = LaunchStatus::Failed;
@@ -395,7 +391,7 @@ async fn attempt<D: LauncherDeps>(
         AccountKind::Official => None,
     };
     // 等檢查或輪到 Steam 會話時，使用者可能已自行開了這個帳號
-    if is_listed(&deps.running_accounts().await, account) {
+    if is_listed(&deps.running_accounts().await, &account.name) {
         return Ok(LaunchStatus::SkippedRunning);
     }
     let ticket = match account.kind {
@@ -410,7 +406,16 @@ async fn attempt<D: LauncherDeps>(
             ticket.as_ref().map(Borrow::borrow),
         )
         .await
-        .map_err(Failure::Login)?;
+        .map_err(|e| match e {
+            LoginError::PlatformMismatch if account.kind == AccountKind::Official => {
+                log(format!(
+                    "[launch] account {}: platform mismatch, kind corrected to Steam",
+                    account.id
+                ));
+                Failure::KindCorrected(AccountKind::Steam)
+            }
+            e => Failure::Login(e),
+        })?;
     drop(ticket);
     drop(steam_turn);
     let creds = Credentials {
@@ -534,7 +539,7 @@ mod tests {
         running: Mutex<Vec<String>>,
         /// 檢查途中被開起來的帳號。
         starts_running: Option<&'static str>,
-        reject: Option<(&'static str, &'static str)>,
+        reject: Option<(&'static str, LoginError)>,
         steam: Result<(), SteamError>,
         patch: fn(InstallSource) -> PatchResult,
         barrier: Option<Barrier>,
@@ -630,10 +635,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 self.steam_active.fetch_sub(1, Ordering::SeqCst);
             }
-            if let Some((name, raw)) = self.reject
-                && name == account
+            if let Some((name, error)) = &self.reject
+                && *name == account
             {
-                return Err(LoginError::Rejected { raw: raw.into() });
+                return Err(error.clone());
             }
             Ok(LoginOutcome {
                 user_id: "1".into(),
@@ -1030,7 +1035,12 @@ mod tests {
     #[tokio::test]
     async fn login_rejection_surfaces_server_text_and_others_continue() {
         let fake = Fake {
-            reject: Some(("a-name", "Invalid password")),
+            reject: Some((
+                "a-name",
+                LoginError::Rejected {
+                    raw: "Invalid password".into(),
+                },
+            )),
             ..Fake::default()
         };
         let selected = [
@@ -1047,6 +1057,33 @@ mod tests {
         );
         assert_eq!(*status_of(&results, "b"), LaunchStatus::Opened);
         assert_eq!(*status_of(&results, "s"), LaunchStatus::Opened);
+    }
+
+    #[tokio::test]
+    async fn official_account_with_a_platform_mismatch_is_corrected_to_steam() {
+        let fake = Fake {
+            reject: Some(("a-name", LoginError::PlatformMismatch)),
+            ..Fake::default()
+        };
+        let results = launch_accounts(&[account("a", AccountKind::Official)], &fake).await;
+        assert_eq!(
+            *status_of(&results, "a"),
+            LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam))
+        );
+        assert!(fake.spawned.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steam_account_with_a_platform_mismatch_is_not_corrected() {
+        let fake = Fake {
+            reject: Some(("s-name", LoginError::PlatformMismatch)),
+            ..Fake::default()
+        };
+        let results = launch_accounts(&[account("s", AccountKind::Steam)], &fake).await;
+        assert_eq!(
+            *status_of(&results, "s"),
+            LaunchStatus::Failed(Failure::Login(LoginError::PlatformMismatch))
+        );
     }
 
     #[tokio::test]

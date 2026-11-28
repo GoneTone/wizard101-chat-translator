@@ -132,6 +132,16 @@ fn each_row_has_a_checkbox_badges_and_its_own_launch_button() {
 }
 
 #[test]
+fn the_steam_note_shows_only_when_a_steam_account_is_listed() {
+    let h = window(three(), &[], &[]);
+    assert!(!has_label(&h, &tr("launch.steam_limit")));
+    let mut accounts = three();
+    accounts[1].kind = AccountKind::Steam;
+    let h = window(accounts, &[], &[]);
+    assert!(has_label(&h, &tr("launch.steam_limit")));
+}
+
+#[test]
 fn a_row_button_launches_only_that_account() {
     let mut h = window(three(), &["b"], &[]);
     click_nth(&mut h, &tr("button.launch"), 0);

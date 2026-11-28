@@ -1,8 +1,8 @@
-//! 「遊戲帳號」分頁：遊戲安裝位置卡、啟動後自動關窗的開關與 Steam 限制等說明，接著是帳號清單（執行中標記、單獨啟動、編輯、刪除）。
+//! 「遊戲帳號」分頁：遊戲安裝位置卡、啟動後自動關窗的開關與 Steam 限制等說明，接著是帳號清單（執行中標記、編輯、刪除）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{Id, Label, RichText, Ui};
 use serde_json::Value;
@@ -10,8 +10,7 @@ use serde_json::Value;
 use super::account_dialog::AccountDialog;
 use super::dialog::{Choice, confirm_delete};
 use super::env::{Round, SettingsEnv, SettingsEvent};
-use super::launch_window::{account_badges, status_line};
-use super::patch_card::{PatchBoard, status_block};
+use super::launch_window::account_badges;
 use super::theme;
 use super::widgets::{
     card, danger_secondary_button, dashed_button, hint, list_card, secondary_button, setting_row,
@@ -22,9 +21,8 @@ use crate::config::services::new_id;
 use crate::i18n::t;
 use crate::launcher::accounts::{self, Account, launch_auto_close, set_launch_auto_close};
 use crate::launcher::install::{Install, InstallSource, installs_with, is_valid_install};
-use crate::launcher::orchestrate::{LaunchStatus, forget_exited};
-use crate::launcher::patch::PatchStatus;
-use crate::launcher::running::RUNNING_REFRESH_SECS;
+use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
+use crate::launcher::running::{RUNNING_REFRESH_SECS, is_listed};
 use crate::logs::log;
 
 enum Dialog {
@@ -34,7 +32,6 @@ enum Dialog {
 }
 
 enum CardAction {
-    Launch(String),
     Edit(String),
     Delete(String),
 }
@@ -56,19 +53,15 @@ pub struct AccountsPane {
     running_at: Option<f64>,
     /// 執行中帳號的掃描還在背景跑；同時只有一次。
     scanning: bool,
-    /// 各帳號（id）最近一次的啟動進度。
+    /// 各帳號（id）最近一次的啟動進度；不顯示，只用來擋住啟動中的帳號被驗證。
     statuses: HashMap<String, LaunchStatus>,
-    /// 各安裝的更新狀態。
-    patch: PatchBoard,
     folder_round: Round,
     /// 上次選到的資料夾不是有效的安裝。
     invalid_folder: bool,
     /// 這一幀對話框存好的帳號；外層讀走（`take_committed`）後寫檔。
     committed: Option<Account>,
-    /// 剛選定了有效的遊戲安裝位置；外層讀走（`take_path_committed`）後寫檔，設定頁的〔啟動〕才用得到。
+    /// 剛選定了有效的遊戲安裝位置；外層讀走（`take_path_committed`）後立刻寫檔，啟動遊戲帳號視窗才讀得到。
     path_committed: bool,
-    /// 這一幀按了〔啟動〕的帳號 id；外層讀走（`take_launch`）。
-    launch: Option<String>,
 }
 
 impl AccountsPane {
@@ -87,12 +80,10 @@ impl AccountsPane {
             running_at: None,
             scanning: false,
             statuses: HashMap::new(),
-            patch: PatchBoard::default(),
             folder_round: Round::new("game folder dialog"),
             invalid_folder: false,
             committed: None,
             path_committed: false,
-            launch: None,
         }
     }
 
@@ -137,12 +128,7 @@ impl AccountsPane {
         std::mem::take(&mut self.path_committed)
     }
 
-    /// 這一幀按了〔啟動〕的帳號 id；讀走就清掉。
-    pub fn take_launch(&mut self) -> Option<String> {
-        self.launch.take()
-    }
-
-    /// 背景結果：偵測到的安裝、執行中帳號、啟動與更新進度、選到的資料夾。
+    /// 背景結果：偵測到的安裝、執行中帳號、啟動進度、選到的資料夾、帳號驗證。
     pub fn apply(&mut self, event: &SettingsEvent) {
         match event {
             SettingsEvent::InstallsDetected { installs } => {
@@ -155,26 +141,20 @@ impl AccountsPane {
                 self.scanning = false;
             }
             SettingsEvent::LaunchStatus { id, status } => {
+                if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status {
+                    accounts::set_kind(&mut self.accounts, id, *kind);
+                }
                 self.statuses.insert(id.clone(), status.clone());
-            }
-            SettingsEvent::PatchStatus { source, status } => {
-                self.set_patch_status(*source, status.clone(), Instant::now())
             }
             SettingsEvent::GameFolderPicked { round, path } => {
                 self.folder_picked(*round, path.as_deref())
             }
+            SettingsEvent::AccountVerified { round, result } => match &mut self.dialog {
+                Dialog::Edit(dialog) => dialog.verified(*round, result),
+                _ => log("[settings] account verification result discarded: dialog closed"),
+            },
             _ => {}
         }
-    }
-
-    /// 換上某份安裝在 `now` 時的更新狀態；`None` 是收起。
-    pub fn set_patch_status(
-        &mut self,
-        source: InstallSource,
-        status: Option<PatchStatus>,
-        now: Instant,
-    ) {
-        self.patch.apply(source, status, now);
     }
 
     /// 是有效的安裝才採用，否則顯示錯誤；過期或取消的結果丟掉。
@@ -205,7 +185,7 @@ impl AccountsPane {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = theme::CARD_GAP;
             self.location_card(ui, env);
-            // 設定與說明放在清單前，帳號一多也不會被擠到最下面
+            // 設定放在清單前，帳號一多也不會被擠到最下面
             card(ui, |ui| {
                 let label = t("accounts.auto_close", &[]);
                 let hint = t("accounts.auto_close_hint", &[]);
@@ -213,7 +193,6 @@ impl AccountsPane {
                     toggle(ui, &mut self.auto_close, &label);
                 });
             });
-            hint(ui, &t("accounts.steam_limit", &[]), theme::TEXT_SECONDARY);
             ui.add_space(6.0);
             ui.add(Label::new(
                 RichText::new(t("accounts.my_accounts", &[])).font(theme::bold(theme::TEXT_SIZE)),
@@ -231,10 +210,6 @@ impl AccountsPane {
                 self.dialog = Dialog::Edit(Box::new(AccountDialog::new(new_id(&ids))));
             }
             match action {
-                Some(CardAction::Launch(id)) => {
-                    log(format!("[launch] launch requested from settings: {id}"));
-                    self.launch = Some(id);
-                }
                 Some(CardAction::Edit(id)) => {
                     if let Some(account) = self.accounts.iter().find(|a| a.id == id) {
                         self.dialog = Dialog::Edit(Box::new(AccountDialog::edit(account)));
@@ -244,7 +219,7 @@ impl AccountsPane {
                 None => {}
             }
         });
-        self.show_dialog(ui);
+        self.show_dialog(ui, env);
     }
 
     fn refresh(&mut self, ui: &Ui, env: &dyn SettingsEnv) {
@@ -271,7 +246,6 @@ impl AccountsPane {
         let detected = self.detected.clone().unwrap_or_default();
         let installs = installs_with(detected, self.game_path.as_deref());
         let invalid = self.invalid_folder;
-        let patch = &self.patch;
         let mut change = false;
         card(ui, |ui| {
             let details = |ui: &mut Ui| {
@@ -280,20 +254,13 @@ impl AccountsPane {
                 } else if installs.is_empty() {
                     hint(ui, &t("accounts.install_none", &[]), theme::TEXT_SECONDARY);
                 }
-                for (i, install) in installs.iter().enumerate() {
+                for install in &installs {
                     let key = match install.source {
                         InstallSource::Steam => "accounts.install_steam",
                         InstallSource::Official => "accounts.install_official",
                     };
                     let path = install.root.display().to_string();
                     hint(ui, &t(key, &[("path", &path)]), theme::TEXT_SECONDARY);
-                    if patch.status(install.source).is_some() {
-                        status_block(ui, patch, install.source);
-                        // 卡內列距是 0，不隔開的話狀態像是下一份安裝的
-                        if i + 1 < installs.len() {
-                            ui.add_space(6.0);
-                        }
-                    }
                 }
                 if invalid {
                     hint(ui, &t("accounts.invalid_folder", &[]), theme::ERROR);
@@ -310,13 +277,8 @@ impl AccountsPane {
     }
 
     fn account_card(&self, ui: &mut Ui, account: &Account) -> Option<CardAction> {
-        let running = self
-            .running
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&account.name));
-        let status = self.statuses.get(&account.id);
-        let busy = running || status.is_some_and(LaunchStatus::in_progress);
-        let (launch, edit, delete) = list_card(
+        let running = is_listed(&self.running, &account.name);
+        let (edit, delete) = list_card(
             ui,
             Id::unique(("account_card_buttons", &account.id)),
             |_| {},
@@ -324,22 +286,13 @@ impl AccountsPane {
             &account_badges(account, running),
             "",
             |ui| {
-                let launch = ui
-                    .add_enabled_ui(!busy, |ui| secondary_button(ui, &t("button.launch", &[])))
-                    .inner
-                    .clicked();
                 let edit = secondary_button(ui, &t("button.edit", &[])).clicked();
                 let delete = danger_secondary_button(ui, &t("button.delete", &[])).clicked();
-                (launch, edit, delete)
+                (edit, delete)
             },
         );
-        if let Some(status) = status {
-            status_line(ui, status);
-        }
         let id = account.id.clone();
-        if launch {
-            Some(CardAction::Launch(id))
-        } else if edit {
+        if edit {
             Some(CardAction::Edit(id))
         } else if delete {
             Some(CardAction::Delete(id))
@@ -348,26 +301,24 @@ impl AccountsPane {
         }
     }
 
-    fn show_dialog(&mut self, ui: &Ui) {
+    fn show_dialog(&mut self, ui: &Ui, env: &dyn SettingsEnv) {
         match &mut self.dialog {
             Dialog::Closed => {}
-            Dialog::Edit(dialog) => match dialog.show(ui, &self.accounts) {
-                Choice::Open => {}
-                Choice::Cancel => self.dialog = Dialog::Closed,
-                Choice::Done(account) => {
-                    // 改過的帳號不留上次的結果，例如改好密碼後還掛著密碼錯誤
-                    if !self
-                        .statuses
-                        .get(&account.id)
-                        .is_some_and(LaunchStatus::in_progress)
-                    {
-                        self.statuses.remove(&account.id);
+            Dialog::Edit(dialog) => {
+                let launching = self
+                    .statuses
+                    .get(dialog.id())
+                    .is_some_and(LaunchStatus::in_progress);
+                match dialog.show(ui, &self.accounts, env, launching) {
+                    Choice::Open => {}
+                    Choice::Cancel => self.dialog = Dialog::Closed,
+                    Choice::Done(account) => {
+                        accounts::upsert(&mut self.accounts, account.clone());
+                        self.committed = Some(account);
+                        self.dialog = Dialog::Closed;
                     }
-                    accounts::upsert(&mut self.accounts, account.clone());
-                    self.committed = Some(account);
-                    self.dialog = Dialog::Closed;
                 }
-            },
+            }
             Dialog::Confirm { id } => {
                 let id = id.clone();
                 let name = self

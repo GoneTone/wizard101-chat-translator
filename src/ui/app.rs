@@ -298,7 +298,7 @@ impl App {
             Some(wiring) => {
                 let cfg = read(&wiring.cfg).clone();
                 wiring.host.open(&cfg);
-                replay_patch_status(&mut wiring.host, &self.launch);
+                replay_progress(&mut wiring.host, &self.launch);
             }
             None => log("[ui] settings button clicked but no settings window is wired"),
         }
@@ -310,7 +310,7 @@ impl App {
             Some(wiring) => {
                 let cfg = read(&wiring.cfg).clone();
                 wiring.host.open_at(&cfg, page);
-                replay_patch_status(&mut wiring.host, &self.launch);
+                replay_progress(&mut wiring.host, &self.launch);
             }
             None => log(format!(
                 "[ui] settings page {page:?} requested but no settings window is wired"
@@ -410,7 +410,7 @@ impl App {
         &mut self.launch
     }
 
-    /// 接上一鍵啟動：啟動遊戲帳號視窗與設定頁的「啟動」、勾選與自動關窗的變動都交給 `on_launch`（「前往新增帳號」由 App 自己處理）。
+    /// 接上一鍵啟動：啟動遊戲帳號視窗的啟動、勾選與自動關窗的變動都交給 `on_launch`（「前往新增帳號」由 App 自己處理）。
     pub fn set_on_launch(&mut self, on_launch: impl FnMut(LaunchAction) + 'static) {
         self.on_launch = Box::new(on_launch);
     }
@@ -667,12 +667,6 @@ impl App {
             },
             UiEvent::LocalChanged => ctx.request_repaint(),
             UiEvent::PatchStatus { source, status } => {
-                if let Some(wiring) = &mut self.settings {
-                    wiring.host.apply(SettingsEvent::PatchStatus {
-                        source,
-                        status: status.clone(),
-                    });
-                }
                 self.launch.set_patch_status(source, status);
             }
             UiEvent::LaunchStatus { id, status } => {
@@ -818,7 +812,6 @@ impl App {
                 }
                 self.reload_accounts();
             }
-            SettingsAction::LaunchAccounts(ids) => (self.on_launch)(LaunchAction::Launch(ids)),
             SettingsAction::Cancel => {
                 if let Some(wiring) = &mut self.settings {
                     (wiring.on_cancel)();
@@ -1061,17 +1054,17 @@ impl eframe::App for App {
     }
 }
 
-/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態補送過去，兩邊才一致。
-fn replay_patch_status(host: &mut SettingsHost, launch: &LaunchHost) {
-    let mut count = 0;
-    for (source, status) in launch.patch().entries() {
-        let status = Some(status.clone());
-        host.apply(SettingsEvent::PatchStatus { source, status });
-        count += 1;
+/// 設定頁每次開窗都是新的，把進行中的帳號啟動補送過去，帳號對話框才擋得住啟動中的帳號。
+fn replay_progress(host: &mut SettingsHost, launch: &LaunchHost) {
+    let mut launches = 0;
+    for (id, status) in launch.launch_statuses().filter(|(_, s)| s.in_progress()) {
+        let (id, status) = (id.to_owned(), status.clone());
+        host.apply(SettingsEvent::LaunchStatus { id, status });
+        launches += 1;
     }
-    if count > 0 {
+    if launches > 0 {
         log(format!(
-            "[ui] settings opened: replayed {count} install update status(es)"
+            "[ui] settings opened: replayed {launches} launch status(es)"
         ));
     }
 }

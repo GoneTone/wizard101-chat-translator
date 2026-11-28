@@ -15,6 +15,7 @@ use wizard101_chat_translator::launcher::install::Install;
 use wizard101_chat_translator::local::store::{Installed, Manifest};
 use wizard101_chat_translator::local::{Command, Snapshot};
 use wizard101_chat_translator::ui::settings::env::SettingsEnv;
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub struct FakeEnv {
@@ -51,6 +52,10 @@ pub struct FakeEnv {
     /// 要求偵測安裝的次數。
     pub install_detections: Cell<usize>,
     pub folder_picks: RefCell<Vec<u64>>,
+    /// 收到的帳號驗證要求：round、名稱、密碼、confirmed。
+    pub verifications: RefCell<Vec<(u64, String, String, bool)>>,
+    /// 每次驗證要求帶的帳號 id。
+    pub verified_ids: RefCell<Vec<String>>,
 }
 
 impl SettingsEnv for FakeEnv {
@@ -110,6 +115,19 @@ impl SettingsEnv for FakeEnv {
     }
     fn pick_game_folder(&self, round: u64) {
         self.folder_picks.borrow_mut().push(round);
+    }
+    fn verify_account(
+        &self,
+        round: u64,
+        id: String,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    ) {
+        self.verified_ids.borrow_mut().push(id);
+        self.verifications
+            .borrow_mut()
+            .push((round, name, password.to_string(), confirmed));
     }
 }
 

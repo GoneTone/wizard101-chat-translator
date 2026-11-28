@@ -88,25 +88,55 @@ pub fn account_in_command_line(cmdline: &str) -> Option<String> {
     args.get(u + 3).cloned()
 }
 
-/// 目前執行中遊戲用戶端的帳號名（不論是誰開的）。
-pub fn running_accounts() -> Vec<String> {
-    let names: Vec<String> = process_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|&pid| process_exe_path(pid).is_some_and(|p| is_game_process_path(&p)))
-        .filter_map(|pid| account_in_command_line(&process_command_line(pid)?))
-        .collect();
+/// 帳號名在不在執行中清單裡（不分 ASCII 大小寫）。
+pub fn is_listed(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// 一次執行中帳號掃描的結果。
+pub struct RunningScan {
+    pub names: Vec<String>,
+    /// 程序列舉失敗，或有遊戲用戶端的命令列讀不到：`names` 可能漏帳號。
+    pub incomplete: bool,
+}
+
+impl RunningScan {
+    /// 帳號可能正在執行：在清單裡，或掃描不完整無法排除。
+    pub fn may_be_running(&self, name: &str) -> bool {
+        self.incomplete || is_listed(&self.names, name)
+    }
+}
+
+/// 掃描執行中遊戲用戶端的帳號名（不論是誰開的），並回報掃描是否完整。
+pub fn scan_running() -> RunningScan {
+    let pids = process_ids();
+    let mut incomplete = pids.is_none();
+    let mut names = Vec::new();
+    for pid in pids.unwrap_or_default() {
+        if !process_exe_path(pid).is_some_and(|p| is_game_process_path(&p)) {
+            continue;
+        }
+        match process_command_line(pid) {
+            Some(cmdline) => names.extend(account_in_command_line(&cmdline)),
+            None => incomplete = true,
+        }
+    }
     // 設定頁會定時輪詢，只在清單變動時記錄
-    static LAST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
     let mut last = lock(&LAST);
-    if last.as_ref() != Some(&names) {
+    if last.as_ref() != Some(&(names.clone(), incomplete)) {
         log(format!(
-            "[launch] {} running account(s): {names:?}",
+            "[launch] {} running account(s), incomplete={incomplete}",
             names.len()
         ));
-        *last = Some(names.clone());
+        *last = Some((names.clone(), incomplete));
     }
-    names
+    RunningScan { names, incomplete }
+}
+
+/// 目前執行中遊戲用戶端的帳號名（不論是誰開的）。
+pub fn running_accounts() -> Vec<String> {
+    scan_running().names
 }
 
 #[cfg(test)]
@@ -146,6 +176,24 @@ mod tests {
         ));
         assert!(!busy_paths(root, Some(&[])));
         assert!(busy_paths(root, None), "enumeration failure counts as busy");
+    }
+
+    #[test]
+    fn incomplete_scan_may_hide_any_account() {
+        let scan = |incomplete| RunningScan {
+            names: vec!["Alice".into()],
+            incomplete,
+        };
+        assert!(scan(false).may_be_running("alice"));
+        assert!(!scan(false).may_be_running("bob"));
+        assert!(scan(true).may_be_running("bob"));
+    }
+
+    #[test]
+    fn listed_check_ignores_ascii_case() {
+        let names = vec!["Alice".to_string()];
+        assert!(is_listed(&names, "alice"));
+        assert!(!is_listed(&names, "alicia"));
     }
 
     #[test]

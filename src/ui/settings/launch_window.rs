@@ -3,7 +3,6 @@
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Checkbox, Color32, Frame, Id, Margin, Panel, Ui, WidgetInfo};
 
-use super::account_dialog::kind_label;
 use super::launch_list::{LaunchList, SelectAll};
 use super::patch_card::{PatchBoard, board_card};
 use super::release_card::{FOOTER_MARGIN, HEADER_MARGIN, LIST_PADDING};
@@ -12,12 +11,12 @@ use super::widgets::{
     hint, list_card, primary_button, right_aligned, scroll_page, secondary_button,
 };
 use crate::i18n::t;
-use crate::launcher::Account;
 use crate::launcher::install::InstallSource;
 use crate::launcher::launch::LaunchError;
-use crate::launcher::login::LoginError;
+use crate::launcher::login::{LoginError, PLATFORM_MISMATCH};
 use crate::launcher::orchestrate::{Failure, LaunchStatus};
 use crate::launcher::steam::SteamError;
+use crate::launcher::{Account, AccountKind};
 use crate::logs::log;
 
 /// 視窗要 App 做的事。
@@ -45,9 +44,13 @@ pub fn status_text(status: &LaunchStatus) -> String {
     }
 }
 
+/// 帶 `{error}` 參數的失敗文字。
+fn with_error(key: &str, error: &str) -> String {
+    t(key, &[("error", error)])
+}
+
 /// 啟動失敗的顯示文字。
 pub fn failure_text(failure: &Failure) -> String {
-    let with_error = |key, error: &str| t(key, &[("error", error)]);
     match failure {
         Failure::Password => t("launch.failed_password", &[]),
         Failure::Steam(SteamError::NotRunning) => t("launch.failed_steam_not_running", &[]),
@@ -59,12 +62,22 @@ pub fn failure_text(failure: &Failure) -> String {
         }
         Failure::Steam(SteamError::NoSession) => t("launch.failed_steam_no_session", &[]),
         Failure::Steam(SteamError::Timeout) => t("launch.failed_steam_timeout", &[]),
-        Failure::Login(LoginError::Connect(e)) => with_error("launch.failed_connect", e),
-        Failure::Login(LoginError::Rejected { raw }) => raw.clone(),
-        Failure::Login(LoginError::Protocol(e)) => with_error("launch.failed_protocol", e),
+        Failure::Login(e) => login_error_text(e),
+        Failure::KindCorrected(_) => t("launch.kind_corrected", &[]),
         Failure::Launch(LaunchError::ClientMissing) => t("launch.failed_client_missing", &[]),
         Failure::Launch(LaunchError::Spawn(e)) => with_error("launch.failed_spawn", e),
         Failure::Patch => t("launch.not_started", &[]),
+    }
+}
+
+/// 登入失敗的顯示文字；伺服器的其他拒絕原因直接是原文。
+pub fn login_error_text(e: &LoginError) -> String {
+    match e {
+        LoginError::Connect(e) => with_error("launch.failed_connect", e),
+        LoginError::Protocol(e) => with_error("launch.failed_protocol", e),
+        LoginError::WrongCredentials => t("launch.wrong_credentials", &[]),
+        LoginError::PlatformMismatch => PLATFORM_MISMATCH.into(),
+        LoginError::Rejected { raw } => raw.clone(),
     }
 }
 
@@ -84,6 +97,15 @@ pub(crate) fn status_color(status: &LaunchStatus) -> Color32 {
 pub(super) fn status_line(ui: &mut Ui, status: &LaunchStatus) {
     ui.add_space(4.0 - ui.spacing().item_spacing.y);
     hint(ui, &status_text(status), status_color(status));
+}
+
+/// 帳號類型的顯示名稱。
+fn kind_label(kind: AccountKind) -> String {
+    let key = match kind {
+        AccountKind::Official => "accounts.kind_official",
+        AccountKind::Steam => "accounts.kind_steam",
+    };
+    t(key, &[])
 }
 
 /// 帳號列的標記：類型在前、位置固定；窄視窗截掉的是後面的執行中，〔啟動〕停用仍看得出。
@@ -117,6 +139,10 @@ pub fn show(
         .show(ui, |ui| header(ui, list, &mut actions));
     let margin = Margin::symmetric(20, LIST_PADDING);
     scroll_page(ui, "launch_window_list", margin, theme::CARD_GAP, |ui| {
+        // 放在最上面：帳號一多，放清單底下要捲到底才看得到
+        if list.accounts().iter().any(|a| a.kind == AccountKind::Steam) {
+            hint(ui, &t("launch.steam_limit", &[]), theme::TEXT_SECONDARY);
+        }
         board_card(ui, patch);
         for account in list.accounts().to_vec() {
             row(ui, list, &account, &mut actions);
@@ -228,4 +254,25 @@ fn selection_changed(list: &LaunchList) -> LaunchAction {
         ids.len()
     ));
     LaunchAction::SelectionChanged(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_errors_map_to_their_texts() {
+        assert_eq!(
+            login_error_text(&LoginError::WrongCredentials),
+            t("launch.wrong_credentials", &[])
+        );
+        let banned = LoginError::Rejected {
+            raw: "Banned".into(),
+        };
+        assert_eq!(login_error_text(&banned), "Banned");
+        assert_eq!(
+            login_error_text(&LoginError::PlatformMismatch),
+            "AccountClientMismatch"
+        );
+    }
 }

@@ -38,6 +38,7 @@ mod local_hf;
 mod local_runtime;
 mod local_server;
 mod local_settings;
+mod login_platform_probe;
 mod logs_golden;
 mod mem_reader;
 mod net_proxy;

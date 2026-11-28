@@ -24,8 +24,9 @@ use common::wizard::configured_cfg as wizard_cfg;
 use wizard101_chat_translator::config::services::ServiceSpec;
 use wizard101_chat_translator::config::{Config, app_name};
 use wizard101_chat_translator::i18n::{self, current_language, language_name, t};
-use wizard101_chat_translator::launcher::install::{Install, InstallSource};
-use wizard101_chat_translator::launcher::patch::{PatchFailure, PatchStatus};
+use wizard101_chat_translator::launcher::accounts::{encrypt_password, store};
+use wizard101_chat_translator::launcher::orchestrate::LaunchStatus;
+use wizard101_chat_translator::launcher::{Account, AccountKind};
 use wizard101_chat_translator::runtime::updater::Release;
 use wizard101_chat_translator::ui::app::{App, Inbox, channel};
 use wizard101_chat_translator::ui::events::{UiEvent, UiPoster};
@@ -33,12 +34,13 @@ use wizard101_chat_translator::ui::fonts_egui;
 use wizard101_chat_translator::ui::overlay::frame::Frame;
 use wizard101_chat_translator::ui::release_notes_host::ReleaseNotesHost;
 use wizard101_chat_translator::ui::settings::env::{SettingsEnv, SettingsEvent};
-use wizard101_chat_translator::ui::settings::patch_card::status_text;
+use wizard101_chat_translator::ui::settings::launch_window::status_text as launch_status_text;
 use wizard101_chat_translator::ui::settings::release_notes_window::NotesAction;
 use wizard101_chat_translator::ui::settings::theme;
 use wizard101_chat_translator::ui::settings_host::{
     SettingsHost, WindowOps, WizardHost, initial_size,
 };
+use zeroize::Zeroizing;
 
 /// 替身找到的設定視窗／精靈 HWND。
 const FAKE_HWND: isize = 0x5E77;
@@ -127,6 +129,16 @@ impl SettingsEnv for SharedEnv {
     }
     fn pick_game_folder(&self, round: u64) {
         self.0.pick_game_folder(round);
+    }
+    fn verify_account(
+        &self,
+        round: u64,
+        id: String,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    ) {
+        self.0.verify_account(round, id, name, password, confirmed);
     }
 }
 
@@ -590,58 +602,63 @@ fn applying_a_changed_language_without_a_preview_relabels_once() {
     assert_eq!(h.state().ui_language(), "en-US");
 }
 
-/// 開設定視窗的遊戲帳號頁，偵測結果是 Steam 與官網兩份安裝。
-fn open_accounts_with_installs(h: &mut Harness<'_, App>, wired: &Wired) {
-    open_settings(h);
-    click(h, Role::Tab, &tr("settings.tab.accounts"));
-    let installs = vec![
-        Install {
-            source: InstallSource::Steam,
-            root: r"D:\Steam\Wizard101".into(),
-        },
-        Install {
-            source: InstallSource::Official,
-            root: r"D:\Games\Wizard101".into(),
-        },
-    ];
-    let event = SettingsEvent::InstallsDetected { installs };
-    wired.poster.post(UiEvent::Settings(event));
-    run(h);
-}
-
-/// `reason` 畫在官網版路徑下方。
-fn reason_under_official_path(h: &Harness<'_, App>, reason: &str) -> bool {
-    let path = t(
-        "accounts.install_official",
-        &[("path", r"D:\Games\Wizard101")],
+#[test]
+fn launch_progress_made_before_settings_opened_gates_account_verification() {
+    let _lock = language_lock();
+    i18n::set_language("en-US");
+    let mut cfg = settings_cfg();
+    store(
+        &mut cfg,
+        &[Account {
+            id: "a".into(),
+            name: "alice".into(),
+            kind: AccountKind::Official,
+            password_dpapi: encrypt_password("old").unwrap(),
+        }],
     );
-    let path = h.get_by_label(&path).rect();
-    h.query_by_label(reason)
-        .is_some_and(|r| r.rect().min.y >= path.max.y)
+    let (mut h, wired) = settings_app(cfg);
+    wired.poster.post(UiEvent::LaunchStatus {
+        id: "a".into(),
+        status: LaunchStatus::LoggingIn,
+    });
+    run(&mut h);
+    open_settings(&mut h);
+    click(&mut h, Role::Tab, &tr("settings.tab.accounts"));
+    click_nth(&mut h, &tr("button.edit"), 0);
+    h.get_by_label(&tr("accounts.field_name")).click();
+    run(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("alice2".into()));
+    run(&mut h);
+    click_in_dialog(&mut h, &tr("accounts.edit_title"), &tr("button.save"));
+    let question = t("accounts.confirm_verify_running", &[("name", "alice2")]);
+    assert!(has_label(&h, &question));
+    assert!(wired.env.verifications.borrow().is_empty());
 }
 
 #[test]
-fn install_status_received_while_settings_was_closed_shows_on_open_and_reopen() {
+fn finished_launches_are_not_replayed_into_settings() {
     let _lock = language_lock();
     i18n::set_language("en-US");
-    let (mut h, wired) = settings_app(settings_cfg());
-    let failed = PatchStatus::Failed(PatchFailure::GameOpen);
-    wired.poster.post(UiEvent::PatchStatus {
-        source: InstallSource::Official,
-        status: Some(failed.clone()),
+    let mut cfg = settings_cfg();
+    store(
+        &mut cfg,
+        &[Account {
+            id: "a".into(),
+            name: "alice".into(),
+            kind: AccountKind::Official,
+            password_dpapi: encrypt_password("old").unwrap(),
+        }],
+    );
+    let (mut h, wired) = settings_app(cfg);
+    wired.poster.post(UiEvent::LaunchStatus {
+        id: "a".into(),
+        status: LaunchStatus::Opened,
     });
     run(&mut h);
-    let (reason, _) = status_text(&failed, None);
-    open_accounts_with_installs(&mut h, &wired);
-    assert!(reason_under_official_path(&h, &reason));
-
-    click(&mut h, Role::Button, &tr("button.cancel"));
-    assert!(!has_label(&h, &reason));
-    open_accounts_with_installs(&mut h, &wired);
-    assert!(
-        reason_under_official_path(&h, &reason),
-        "kept across reopen"
-    );
+    open_settings(&mut h);
+    click(&mut h, Role::Tab, &tr("settings.tab.accounts"));
+    assert!(!has_label(&h, &launch_status_text(&LaunchStatus::Opened)));
 }
 
 #[test]

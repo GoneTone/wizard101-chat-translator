@@ -56,6 +56,7 @@ use wizard101_chat_translator::ui::settings_host::{SettingsHost, WindowOps};
 use wizard101_chat_translator::ui::win32::{
     all_monitors, ex_style, hwnd_of, owner_of, scale_at, window_rect, window_title,
 };
+use zeroize::Zeroizing;
 
 const PARK: f32 = 10000.0;
 /// 輸入框的螢幕外游標位置（實體像素）與假的工作區：box 貼在游標下、不被拉回真的螢幕。
@@ -825,6 +826,15 @@ impl SettingsEnv for NoopEnv {
     fn scan_running_accounts(&self) {}
     fn detect_installs(&self) {}
     fn pick_game_folder(&self, _round: u64) {}
+    fn verify_account(
+        &self,
+        _round: u64,
+        _id: String,
+        _name: String,
+        _password: Zeroizing<String>,
+        _confirmed: bool,
+    ) {
+    }
 }
 
 /// 包住 App：檢查執行緒要求時按一次 ⚙，並回報 overlay 的 HWND。

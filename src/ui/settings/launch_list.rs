@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::launcher::Account;
-use crate::launcher::orchestrate::{LaunchStatus, forget_exited};
+use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
+use crate::launcher::running::is_listed;
+use crate::launcher::{Account, accounts};
 
 /// 「全選」勾選框的三態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +70,17 @@ impl LaunchList {
         self.running = names;
     }
 
-    /// 記下某帳號的啟動進度。
+    /// 記下某帳號的啟動進度；平台更正要先改 kind 再記狀態，之後 `set_accounts` 重載才不會當成改過的帳號而丟掉訊息。
     pub fn set_status(&mut self, id: &str, status: LaunchStatus) {
+        if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = &status {
+            accounts::set_kind(&mut self.accounts, id, *kind);
+        }
         self.statuses.insert(id.to_owned(), status);
+    }
+
+    /// 目前記著的各帳號啟動進度。
+    pub fn statuses(&self) -> impl Iterator<Item = (&str, &LaunchStatus)> {
+        self.statuses.iter().map(|(id, s)| (id.as_str(), s))
     }
 
     /// 某帳號目前的啟動進度。
@@ -81,9 +90,7 @@ impl LaunchList {
 
     /// 帳號是否已在執行。
     pub fn is_running(&self, account: &Account) -> bool {
-        self.running
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&account.name))
+        is_listed(&self.running, &account.name)
     }
 
     /// 能不能勾：不在執行、也不在等檢查或登入中。
@@ -447,5 +454,16 @@ mod tests {
         state.forget_batch();
         state.set_status("a", LaunchStatus::Opened);
         assert_eq!(state.settle(), None);
+    }
+
+    #[test]
+    fn kind_correction_updates_the_account_and_keeps_its_message() {
+        let mut state = LaunchList::new(three(), &[]);
+        let corrected = LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam));
+        state.set_status("a", corrected.clone());
+        assert_eq!(state.accounts()[0].kind, AccountKind::Steam);
+        let reloaded = state.accounts().to_vec();
+        state.set_accounts(reloaded, &[]);
+        assert_eq!(state.status("a"), Some(&corrected));
     }
 }

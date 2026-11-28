@@ -14,13 +14,15 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::w;
+use zeroize::Zeroizing;
 
 use crate::config::services::{LOCAL_PROVIDER, ServiceSpec};
 use crate::input::dispatcher::SharedDispatcher;
 use crate::input::recorder::{Recording, record};
-use crate::launcher::install::{self, Install, InstallSource};
+use crate::launcher::accounts::AccountKind;
+use crate::launcher::install::{self, Install};
+use crate::launcher::login::{self, LoginError};
 use crate::launcher::orchestrate::LaunchStatus;
-use crate::launcher::patch::PatchStatus;
 use crate::launcher::running;
 use crate::local;
 use crate::logs::log;
@@ -67,6 +69,40 @@ pub trait SettingsEnv {
     fn detect_installs(&self);
     /// 跳出選資料夾的對話框，選完或取消後投遞 `GameFolderPicked`。
     fn pick_game_folder(&self, round: u64);
+    /// 在背景驗證帳號密碼並判斷帳號類型，完成後投遞 `AccountVerified`。
+    ///
+    /// `confirmed` 為 `false` 時先重新掃描執行中帳號，名稱在裡面就不登入、直接回 `VerifyError::Running`。
+    fn verify_account(
+        &self,
+        round: u64,
+        id: String,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    );
+}
+
+/// 帳號驗證沒能得出類型的原因。
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerifyError {
+    /// 這個帳號正在遊戲中，登入會把它踢下線。
+    Running,
+    /// 登入失敗。
+    Login(LoginError),
+}
+
+/// log 用的驗證結果標籤；只含種類，不含伺服器原文或帳密。
+fn outcome_label(result: &Result<AccountKind, VerifyError>) -> &'static str {
+    match result {
+        Ok(AccountKind::Official) => "Official",
+        Ok(AccountKind::Steam) => "Steam",
+        Err(VerifyError::Running) => "Running",
+        Err(VerifyError::Login(LoginError::Connect(_))) => "Connect",
+        Err(VerifyError::Login(LoginError::Rejected { .. })) => "Rejected",
+        Err(VerifyError::Login(LoginError::PlatformMismatch)) => "PlatformMismatch",
+        Err(VerifyError::Login(LoginError::WrongCredentials)) => "WrongCredentials",
+        Err(VerifyError::Login(LoginError::Protocol(_))) => "Protocol",
+    }
 }
 
 /// `SettingsEnv` 背景工作的結果。
@@ -99,13 +135,13 @@ pub enum SettingsEvent {
     InstallsDetected { installs: Vec<Install> },
     /// 執行中遊戲用戶端的帳號名。
     RunningAccounts { names: Vec<String> },
-    /// 某帳號的開啟進度有變（不論從開啟遊戲帳號視窗還是設定頁開啟）。
-    LaunchStatus { id: String, status: LaunchStatus },
-    /// 某份安裝的更新狀態有變；`None` 是收起。
-    PatchStatus {
-        source: InstallSource,
-        status: Option<PatchStatus>,
+    /// 帳號驗證結束：成功帶回帳號類型。
+    AccountVerified {
+        round: u64,
+        result: Result<AccountKind, VerifyError>,
     },
+    /// 某帳號的開啟進度有變；設定頁不顯示，只用來擋住啟動中的帳號被驗證、同步更正過的帳號類型。
+    LaunchStatus { id: String, status: LaunchStatus },
     /// 開啟遊戲帳號視窗改了「開好後自動關閉」並已存檔。
     LaunchAutoClose(bool),
 }
@@ -381,6 +417,51 @@ impl SettingsEnv for RealEnv {
             }));
         });
     }
+
+    fn verify_account(
+        &self,
+        round: u64,
+        id: String,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    ) {
+        self.post_later(
+            async move {
+                let running = if confirmed {
+                    false
+                } else {
+                    match tokio::task::spawn_blocking(running::scan_running).await {
+                        Ok(scan) => scan.may_be_running(&name),
+                        Err(e) => {
+                            log(format!("[settings] running account scan failed: {e}"));
+                            true
+                        }
+                    }
+                };
+                let result = if running {
+                    log(format!(
+                        "[settings] account verification blocked: account {id} may be running"
+                    ));
+                    Err(VerifyError::Running)
+                } else {
+                    let machine = login::machine_id();
+                    login::verify_account(&name, &password, &machine)
+                        .await
+                        .map_err(VerifyError::Login)
+                };
+                let outcome = outcome_label(&result);
+                log(format!(
+                    "[settings] account verification finished: account {id} result={outcome}"
+                ));
+                SettingsEvent::AccountVerified { round, result }
+            },
+            move |message| SettingsEvent::AccountVerified {
+                round,
+                result: Err(VerifyError::Login(LoginError::Protocol(message))),
+            },
+        );
+    }
 }
 
 fn json_dialog() -> rfd::FileDialog {
@@ -457,6 +538,17 @@ mod tests {
 
     use super::*;
     use crate::input::dispatcher::Dispatcher;
+
+    #[test]
+    fn outcome_labels_carry_no_payload() {
+        assert_eq!(outcome_label(&Ok(AccountKind::Steam)), "Steam");
+        assert_eq!(outcome_label(&Err(VerifyError::Running)), "Running");
+        let rejected = Err(VerifyError::Login(LoginError::Rejected {
+            raw: "secret".into(),
+        }));
+        assert_eq!(outcome_label(&rejected), "Rejected");
+        assert!(!outcome_label(&rejected).contains("secret"));
+    }
 
     #[test]
     fn a_panicking_task_still_delivers_its_failure_event() {
