@@ -30,7 +30,7 @@ use wizard101_chat_translator::runtime::updater::Release;
 use wizard101_chat_translator::translation::clients::ModelInfo;
 use wizard101_chat_translator::translation::errors::TranslateError;
 use wizard101_chat_translator::translation::translator::TestOutcome;
-use wizard101_chat_translator::ui::settings::env::SettingsEvent;
+use wizard101_chat_translator::ui::settings::env::{SettingsEvent, VerifyError};
 use wizard101_chat_translator::ui::settings::launch_list::LaunchList;
 use wizard101_chat_translator::ui::settings::launch_window;
 use wizard101_chat_translator::ui::settings::patch_card::PatchBoard;
@@ -394,6 +394,38 @@ fn accounts_states(language: &'static str, size: Vec2, tag: &str) {
     h.run_steps(3);
     click(&mut h, Role::Button, &tr("button.add_account"));
     save(&mut h, &format!("accounts_{tag}_new"));
+    for (label, text) in [
+        ("accounts.field_name", "carol"),
+        ("accounts.field_password", "pw"),
+    ] {
+        h.get_by_label(&tr(label)).click();
+        h.run_steps(3);
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(3);
+    }
+    let title = tr("accounts.new_title");
+    let save_in_dialog = |h: &mut Harness<'_, Settings>| {
+        h.get_by_role_and_label(Role::Dialog, &title)
+            .get_by_role_and_label(Role::Button, &tr("button.save"))
+            .click();
+        h.run_steps(3);
+    };
+    save_in_dialog(&mut h);
+    save(&mut h, &format!("accounts_{tag}_verifying"));
+    let deliver = |h: &mut Harness<'_, Settings>, result| {
+        let round = h.state().env.verifications.borrow().last().expect("sent").0;
+        h.state_mut()
+            .win
+            .apply(&SettingsEvent::AccountVerified { round, result });
+    };
+    deliver(
+        &mut h,
+        Err(VerifyError::Login(LoginError::WrongCredentials)),
+    );
+    save(&mut h, &format!("accounts_{tag}_wrong_credentials"));
+    save_in_dialog(&mut h);
+    deliver(&mut h, Err(VerifyError::Running));
+    save(&mut h, &format!("accounts_{tag}_confirm_running"));
 }
 
 /// 開啟遊戲帳號視窗：沒有帳號；執行中、登入中、開好、被拒（伺服器原文）各一的帳號清單；兩份安裝更新中；Steam 不是最新。

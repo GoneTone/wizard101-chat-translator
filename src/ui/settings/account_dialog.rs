@@ -179,6 +179,8 @@ impl AccountDialog {
     }
 
     fn body(&mut self, ui: &mut Ui, name_error: Option<&str>, password_error: Option<&str>) {
+        // 說明的是按儲存時的行為，不屬於任何一個欄位
+        hint(ui, &t("accounts.hint_verify", &[]), theme::TEXT_SECONDARY);
         form_row(ui, &t("accounts.field_name", &[]), true, |ui, label| {
             let field = text_field(ui, &mut self.name).labelled_by(label);
             if field.changed() {
@@ -187,7 +189,6 @@ impl AccountDialog {
             if let Some(key) = name_error {
                 hint(ui, &t(key, &[]), theme::ERROR);
             }
-            hint(ui, &t("accounts.hint_verify", &[]), theme::TEXT_SECONDARY);
         });
         let label = t("accounts.field_password", &[]);
         form_row(ui, &label, self.is_new, |ui, label| {
