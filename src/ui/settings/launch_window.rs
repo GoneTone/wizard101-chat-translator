@@ -45,9 +45,13 @@ pub fn status_text(status: &LaunchStatus) -> String {
     }
 }
 
+/// 帶 `{error}` 參數的失敗文字。
+fn with_error(key: &str, error: &str) -> String {
+    t(key, &[("error", error)])
+}
+
 /// 啟動失敗的顯示文字。
 pub fn failure_text(failure: &Failure) -> String {
-    let with_error = |key, error: &str| t(key, &[("error", error)]);
     match failure {
         Failure::Password => t("launch.failed_password", &[]),
         Failure::Steam(SteamError::NotRunning) => t("launch.failed_steam_not_running", &[]),
@@ -69,8 +73,8 @@ pub fn failure_text(failure: &Failure) -> String {
 /// 登入失敗的顯示文字；伺服器的其他拒絕原因直接是原文。
 pub fn login_error_text(e: &LoginError) -> String {
     match e {
-        LoginError::Connect(e) => t("launch.failed_connect", &[("error", e)]),
-        LoginError::Protocol(e) => t("launch.failed_protocol", &[("error", e)]),
+        LoginError::Connect(e) => with_error("launch.failed_connect", e),
+        LoginError::Protocol(e) => with_error("launch.failed_protocol", e),
         LoginError::WrongCredentials => t("launch.wrong_credentials", &[]),
         LoginError::PlatformMismatch => PLATFORM_MISMATCH.into(),
         LoginError::Rejected { raw } => raw.clone(),
