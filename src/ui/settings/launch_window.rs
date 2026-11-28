@@ -64,9 +64,9 @@ pub fn failure_text(failure: &Failure) -> String {
         Failure::Steam(SteamError::NoSession) => t("launch.failed_steam_no_session", &[]),
         Failure::Steam(SteamError::Timeout) => t("launch.failed_steam_timeout", &[]),
         Failure::Login(e) => login_error_text(e),
+        Failure::KindCorrected(_) => t("launch.kind_corrected", &[]),
         Failure::Launch(LaunchError::ClientMissing) => t("launch.failed_client_missing", &[]),
         Failure::Launch(LaunchError::Spawn(e)) => with_error("launch.failed_spawn", e),
-        Failure::KindCorrected(_) => t("launch.kind_corrected", &[]),
         Failure::Patch => t("launch.not_started", &[]),
     }
 }

@@ -30,7 +30,7 @@ pub enum Failure {
     Password,
     Steam(SteamError),
     Login(LoginError),
-    /// 官網帳號被拒於平台不符，實為該平台的帳號；已更正並寫回設定，請使用者再啟動一次。
+    /// 官網帳號因平台不符被拒，帶更正後的平台；已寫回設定，請使用者再啟動一次。
     KindCorrected(AccountKind),
     Launch(LaunchError),
     /// 安裝沒通過更新檢查而未啟動；原因只顯示在該安裝的狀態。

@@ -712,6 +712,10 @@ fn status_sink(
                 },
                 |cfg| save_config(&path, cfg),
             );
+            log(format!(
+                "[launch] account {id}: kind corrected to {kind:?}, saved={}",
+                saved.is_ok()
+            ));
             report_save(&ui, saved.is_ok());
         }
         if !status.in_progress() {
