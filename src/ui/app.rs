@@ -298,7 +298,7 @@ impl App {
             Some(wiring) => {
                 let cfg = read(&wiring.cfg).clone();
                 wiring.host.open(&cfg);
-                replay_patch_status(&mut wiring.host, &self.launch);
+                replay_progress(&mut wiring.host, &self.launch);
             }
             None => log("[ui] settings button clicked but no settings window is wired"),
         }
@@ -310,7 +310,7 @@ impl App {
             Some(wiring) => {
                 let cfg = read(&wiring.cfg).clone();
                 wiring.host.open_at(&cfg, page);
-                replay_patch_status(&mut wiring.host, &self.launch);
+                replay_progress(&mut wiring.host, &self.launch);
             }
             None => log(format!(
                 "[ui] settings page {page:?} requested but no settings window is wired"
@@ -1061,17 +1061,23 @@ impl eframe::App for App {
     }
 }
 
-/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態補送過去，兩邊才一致。
-fn replay_patch_status(host: &mut SettingsHost, launch: &LaunchHost) {
-    let mut count = 0;
+/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態與帳號啟動進度補送過去，兩邊才一致。
+fn replay_progress(host: &mut SettingsHost, launch: &LaunchHost) {
+    let mut patches = 0;
     for (source, status) in launch.patch().entries() {
         let status = Some(status.clone());
         host.apply(SettingsEvent::PatchStatus { source, status });
-        count += 1;
+        patches += 1;
     }
-    if count > 0 {
+    let mut launches = 0;
+    for (id, status) in launch.launch_statuses() {
+        let (id, status) = (id.to_owned(), status.clone());
+        host.apply(SettingsEvent::LaunchStatus { id, status });
+        launches += 1;
+    }
+    if patches + launches > 0 {
         log(format!(
-            "[ui] settings opened: replayed {count} install update status(es)"
+            "[ui] settings opened: replayed {patches} install update status(es), {launches} launch status(es)"
         ));
     }
 }

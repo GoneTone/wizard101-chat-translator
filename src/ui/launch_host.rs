@@ -130,6 +130,11 @@ impl LaunchHost {
         }
     }
 
+    /// 目前記著的各帳號啟動進度。
+    pub fn launch_statuses(&self) -> impl Iterator<Item = (&str, &LaunchStatus)> {
+        self.list.statuses()
+    }
+
     /// 各安裝目前的更新狀態。
     pub fn patch(&self) -> &PatchBoard {
         &self.patch

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::launcher::orchestrate::{Failure, LaunchStatus, forget_exited};
+use crate::launcher::running::is_listed;
 use crate::launcher::{Account, accounts};
 
 /// 「全選」勾選框的三態。
@@ -77,6 +78,11 @@ impl LaunchList {
         self.statuses.insert(id.to_owned(), status);
     }
 
+    /// 目前記著的各帳號啟動進度。
+    pub fn statuses(&self) -> impl Iterator<Item = (&str, &LaunchStatus)> {
+        self.statuses.iter().map(|(id, s)| (id.as_str(), s))
+    }
+
     /// 某帳號目前的啟動進度。
     pub fn status(&self, id: &str) -> Option<&LaunchStatus> {
         self.statuses.get(id)
@@ -84,9 +90,7 @@ impl LaunchList {
 
     /// 帳號是否已在執行。
     pub fn is_running(&self, account: &Account) -> bool {
-        self.running
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&account.name))
+        is_listed(&self.running, &account.name)
     }
 
     /// 能不能勾：不在執行、也不在等檢查或登入中。
