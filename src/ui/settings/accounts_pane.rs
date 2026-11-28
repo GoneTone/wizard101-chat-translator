@@ -142,7 +142,7 @@ impl AccountsPane {
         self.launch.take()
     }
 
-    /// 背景結果：偵測到的安裝、執行中帳號、啟動與更新進度、選到的資料夾。
+    /// 背景結果：偵測到的安裝、執行中帳號、啟動與更新進度、選到的資料夾、帳號驗證。
     pub fn apply(&mut self, event: &SettingsEvent) {
         match event {
             SettingsEvent::InstallsDetected { installs } => {
@@ -166,6 +166,10 @@ impl AccountsPane {
             SettingsEvent::GameFolderPicked { round, path } => {
                 self.folder_picked(*round, path.as_deref())
             }
+            SettingsEvent::AccountVerified { round, result } => match &mut self.dialog {
+                Dialog::Edit(dialog) => dialog.verified(*round, result),
+                _ => log("[settings] account verification result discarded: dialog closed"),
+            },
             _ => {}
         }
     }
@@ -247,7 +251,7 @@ impl AccountsPane {
                 None => {}
             }
         });
-        self.show_dialog(ui);
+        self.show_dialog(ui, env);
     }
 
     fn refresh(&mut self, ui: &Ui, env: &dyn SettingsEnv) {
@@ -351,26 +355,32 @@ impl AccountsPane {
         }
     }
 
-    fn show_dialog(&mut self, ui: &Ui) {
+    fn show_dialog(&mut self, ui: &Ui, env: &dyn SettingsEnv) {
         match &mut self.dialog {
             Dialog::Closed => {}
-            Dialog::Edit(dialog) => match dialog.show(ui, &self.accounts) {
-                Choice::Open => {}
-                Choice::Cancel => self.dialog = Dialog::Closed,
-                Choice::Done(account) => {
-                    // 改過的帳號不留上次的結果，例如改好密碼後還掛著密碼錯誤
-                    if !self
-                        .statuses
-                        .get(&account.id)
-                        .is_some_and(LaunchStatus::in_progress)
-                    {
-                        self.statuses.remove(&account.id);
+            Dialog::Edit(dialog) => {
+                let launching = self
+                    .statuses
+                    .get(dialog.id())
+                    .is_some_and(LaunchStatus::in_progress);
+                match dialog.show(ui, &self.accounts, env, launching) {
+                    Choice::Open => {}
+                    Choice::Cancel => self.dialog = Dialog::Closed,
+                    Choice::Done(account) => {
+                        // 改過的帳號不留上次的結果，例如改好密碼後還掛著密碼錯誤
+                        if !self
+                            .statuses
+                            .get(&account.id)
+                            .is_some_and(LaunchStatus::in_progress)
+                        {
+                            self.statuses.remove(&account.id);
+                        }
+                        accounts::upsert(&mut self.accounts, account.clone());
+                        self.committed = Some(account);
+                        self.dialog = Dialog::Closed;
                     }
-                    accounts::upsert(&mut self.accounts, account.clone());
-                    self.committed = Some(account);
-                    self.dialog = Dialog::Closed;
                 }
-            },
+            }
             Dialog::Confirm { id } => {
                 let id = id.clone();
                 let name = self
