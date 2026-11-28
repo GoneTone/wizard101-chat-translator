@@ -6,8 +6,6 @@ mod about;
 mod advanced;
 mod basic;
 
-use std::time::Instant;
-
 use eframe::egui::{
     Align, Align2, FontId, Frame, Id, Label, Layout, Margin, Rect, RichText, Role, Sense, Stroke,
     Ui, UiBuilder, WidgetInfo, pos2, vec2,
@@ -34,9 +32,7 @@ use crate::config::services::{
 use crate::config::{AdvancedText, Config, default_config, parse_advanced, py};
 use crate::i18n::{current_language, language_name, set_language, t};
 use crate::launcher::accounts;
-use crate::launcher::install::InstallSource;
 use crate::launcher::orchestrate::{Failure, LaunchStatus};
-use crate::launcher::patch::PatchStatus;
 use crate::local::Snapshot;
 use crate::local::fit::{Fit, combined_fit};
 use crate::local::hardware::effective;
@@ -116,8 +112,6 @@ pub enum SettingsAction {
     /// 只帶這次提交的鍵（如術語表編輯畫面〔儲存〕），視窗不關；App 只呼叫 `on_save`，不呼叫 `App::apply_settings`，
     /// 因為部分設定會讓 overlay 的透明度等被重設成預設值。
     Commit(Config),
-    /// 一鍵開啟這些帳號（帳號 id）；視窗不關。
-    LaunchAccounts(Vec<String>),
     /// 取消；預覽中的透明度與語言已在這之前的動作還原，視窗該關了。
     Cancel,
 }
@@ -234,8 +228,7 @@ impl SettingsWindow {
             }
             SettingsEvent::InstallsDetected { .. }
             | SettingsEvent::RunningAccounts { .. }
-            | SettingsEvent::AccountVerified { .. }
-            | SettingsEvent::PatchStatus { .. } => self.accounts.apply(event),
+            | SettingsEvent::AccountVerified { .. } => self.accounts.apply(event),
             // 平台更正已由 app_main 寫進設定檔：草稿與「上次存下的值」一起改，不算未存的變更
             SettingsEvent::LaunchStatus { id, status } => {
                 self.accounts.apply(event);
@@ -249,16 +242,6 @@ impl SettingsWindow {
                 self.saved.insert("launch_auto_close".into(), (*on).into());
             }
         }
-    }
-
-    /// 換上某份安裝在 `now` 時的更新狀態；`None` 是收起。
-    pub fn set_patch_status(
-        &mut self,
-        source: InstallSource,
-        status: Option<PatchStatus>,
-        now: Instant,
-    ) {
-        self.accounts.set_patch_status(source, status, now);
     }
 
     /// 畫整個視窗內容；回傳這一幀要 App 做的事。
@@ -558,9 +541,6 @@ impl SettingsWindow {
                         accounts::upsert(&mut saved, account);
                         accounts::store(&mut self.saved, &saved);
                         self.commit(&["accounts"]);
-                    }
-                    if let Some(id) = self.accounts.take_launch() {
-                        self.pending.push(SettingsAction::LaunchAccounts(vec![id]));
                     }
                 }
                 Page::Advanced => self.advanced_page(ui),

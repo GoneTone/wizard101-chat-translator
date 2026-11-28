@@ -427,7 +427,7 @@
   "accounts.edit_title": "Edit account",
   "accounts.field_name": "Account name",
   "accounts.field_password": "Password",
-  "accounts.hint_verify": "Enter the game account name and password. Saving signs in once to verify them and detects whether it is an official or Steam account.",
+  "accounts.hint_verify": "Enter the game account name and password. Saving signs in once to verify them and detects whether it is an official or Steam account; if this account is playing on another computer, verifying may disconnect it.",
   "accounts.password_keep": "Leave blank to keep the current password.",
   "accounts.password_unreadable": "The saved password can't be read. Please enter the password again.",
   "accounts.verifying": "Verifying…",

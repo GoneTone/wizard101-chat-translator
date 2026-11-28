@@ -667,12 +667,6 @@ impl App {
             },
             UiEvent::LocalChanged => ctx.request_repaint(),
             UiEvent::PatchStatus { source, status } => {
-                if let Some(wiring) = &mut self.settings {
-                    wiring.host.apply(SettingsEvent::PatchStatus {
-                        source,
-                        status: status.clone(),
-                    });
-                }
                 self.launch.set_patch_status(source, status);
             }
             UiEvent::LaunchStatus { id, status } => {
@@ -818,7 +812,6 @@ impl App {
                 }
                 self.reload_accounts();
             }
-            SettingsAction::LaunchAccounts(ids) => (self.on_launch)(LaunchAction::Launch(ids)),
             SettingsAction::Cancel => {
                 if let Some(wiring) = &mut self.settings {
                     (wiring.on_cancel)();
@@ -1061,23 +1054,17 @@ impl eframe::App for App {
     }
 }
 
-/// 設定頁每次開窗都是新的，把啟動視窗留著的各安裝狀態與進行中的帳號啟動補送過去，兩邊才一致。
+/// 設定頁每次開窗都是新的，把進行中的帳號啟動補送過去，帳號對話框才擋得住啟動中的帳號。
 fn replay_progress(host: &mut SettingsHost, launch: &LaunchHost) {
-    let mut patches = 0;
-    for (source, status) in launch.patch().entries() {
-        let status = Some(status.clone());
-        host.apply(SettingsEvent::PatchStatus { source, status });
-        patches += 1;
-    }
     let mut launches = 0;
     for (id, status) in launch.launch_statuses().filter(|(_, s)| s.in_progress()) {
         let (id, status) = (id.to_owned(), status.clone());
         host.apply(SettingsEvent::LaunchStatus { id, status });
         launches += 1;
     }
-    if patches + launches > 0 {
+    if launches > 0 {
         log(format!(
-            "[ui] settings opened: replayed {patches} install update status(es), {launches} launch status(es)"
+            "[ui] settings opened: replayed {launches} launch status(es)"
         ));
     }
 }

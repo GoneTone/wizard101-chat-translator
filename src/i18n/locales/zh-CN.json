@@ -427,7 +427,7 @@
   "accounts.edit_title": "编辑账号",
   "accounts.field_name": "账号名称",
   "accounts.field_password": "密码",
-  "accounts.hint_verify": "输入游戏账号名称与密码。保存时会登录验证一次，并自动判断是官网还是 Steam 账号。",
+  "accounts.hint_verify": "输入游戏账号名称与密码。保存时会登录验证一次，并自动判断是官网还是 Steam 账号；若这个账号正在其他电脑上游戏，验证也可能让它断线。",
   "accounts.password_keep": "留空则沿用原来的密码。",
   "accounts.password_unreadable": "读不到原本保存的密码，请重新输入密码。",
   "accounts.verifying": "验证中…",

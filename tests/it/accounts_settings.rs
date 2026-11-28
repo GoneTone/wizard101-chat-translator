@@ -21,11 +21,9 @@ use wizard101_chat_translator::launcher::accounts::{
 use wizard101_chat_translator::launcher::install::{Install, InstallSource};
 use wizard101_chat_translator::launcher::login::LoginError;
 use wizard101_chat_translator::launcher::orchestrate::{Failure, LaunchStatus};
-use wizard101_chat_translator::launcher::patch::PatchStatus;
 use wizard101_chat_translator::launcher::{Account, AccountKind};
 use wizard101_chat_translator::ui::settings::env::{SettingsEvent, VerifyError};
 use wizard101_chat_translator::ui::settings::launch_window::status_text;
-use wizard101_chat_translator::ui::settings::patch_card;
 use wizard101_chat_translator::ui::settings::theme;
 use wizard101_chat_translator::ui::settings::widgets::card_label;
 use wizard101_chat_translator::ui::settings::window::{Page, SettingsAction, SettingsWindow};
@@ -131,16 +129,6 @@ fn dialog_save_disabled(h: &Harness<State>, title: &str) -> bool {
         .get_by_role_and_label(Role::Button, &tr("button.save"))
         .accesskit_node()
         .is_disabled()
-}
-
-/// 由上往下數第 `index` 顆〔啟動〕是否停用。
-fn launch_disabled(h: &Harness<State>, index: usize) -> bool {
-    let label = tr("button.launch");
-    let mut nodes: Vec<_> = h
-        .query_all_by_role_and_label(Role::Button, &label)
-        .collect();
-    nodes.sort_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
-    nodes[index].accesskit_node().is_disabled()
 }
 
 fn commits(h: &Harness<State>) -> Vec<Config> {
@@ -420,7 +408,6 @@ fn an_unchanged_save_keeps_a_platform_corrected_meanwhile() {
         &h,
         &card_label("alice", &[tr("accounts.kind_steam")])
     ));
-    assert!(has_label(&h, &tr("launch.kind_corrected")));
 }
 
 #[test]
@@ -486,7 +473,7 @@ fn password_edit_state_is_cleared_when_the_dialog_goes_away() {
 }
 
 #[test]
-fn running_account_shows_badge_and_disables_open() {
+fn running_account_shows_badge() {
     let env = FakeEnv {
         running: vec!["ALICE".into()],
         ..FakeEnv::default()
@@ -498,8 +485,6 @@ fn running_account_shows_badge_and_disables_open() {
         &h,
         &card_label("bob", &[tr("accounts.kind_steam")])
     ));
-    assert!(launch_disabled(&h, 0));
-    assert!(!launch_disabled(&h, 1));
 }
 
 #[test]
@@ -528,95 +513,6 @@ fn entering_the_page_detects_in_the_background() {
         &[("path", r"D:\Games\Wizard101")],
     );
     assert!(has_label(&h, &line));
-}
-
-#[test]
-fn install_card_shows_patch_status_under_its_path() {
-    let mut h = open(&two_accounts(), FakeEnv::default());
-    let (steam, official) = (r"D:\Steam\Wizard101", r"D:\Games\Wizard101");
-    let installs = vec![
-        Install {
-            source: InstallSource::Steam,
-            root: steam.into(),
-        },
-        Install {
-            source: InstallSource::Official,
-            root: official.into(),
-        },
-    ];
-    apply(&mut h, SettingsEvent::InstallsDetected { installs });
-    let checking = PatchStatus::Checking {
-        done: 2310,
-        total: 3735,
-    };
-    let status = Some(checking.clone());
-    let source = InstallSource::Steam;
-    apply(&mut h, SettingsEvent::PatchStatus { source, status });
-    let rect = |key: &str, path: &str| {
-        let line = i18n::t(key, &[("path", path)]);
-        h.get_by_label(&line).rect()
-    };
-    let steam_line = rect("accounts.install_steam", steam);
-    let official_line = rect("accounts.install_official", official);
-    let (text, color) = patch_card::status_text(&checking, None);
-    let status = h.get_by_label(&text).rect();
-    let bar = h.get_by_role(Role::ProgressIndicator).rect();
-    assert!(steam_line.max.y <= bar.min.y, "{steam_line:?} {bar:?}");
-    assert!(bar.max.y <= status.min.y, "{bar:?} {status:?}");
-    assert!(
-        status.max.y <= official_line.min.y,
-        "{status:?} {official_line:?}"
-    );
-    assert_eq!(text_sections(&h, &text)[0].1, color);
-
-    let status = None;
-    apply(&mut h, SettingsEvent::PatchStatus { source, status });
-    assert!(!has_label(&h, &text));
-}
-
-#[test]
-fn logging_in_disables_launch_and_shows_the_status() {
-    let mut h = open(&two_accounts(), FakeEnv::default());
-    assert!(!launch_disabled(&h, 1));
-    launch_status(&mut h, "b", LaunchStatus::LoggingIn);
-    assert!(launch_disabled(&h, 1));
-    assert!(!launch_disabled(&h, 0));
-    assert!(has_label(&h, &status_text(&LaunchStatus::LoggingIn)));
-}
-
-#[test]
-fn rejected_login_shows_the_server_text_verbatim() {
-    let mut h = open(&two_accounts(), FakeEnv::default());
-    let raw = "0xd: server says no".to_owned();
-    let failed = LaunchStatus::Failed(Failure::Login(LoginError::Rejected { raw: raw.clone() }));
-    launch_status(&mut h, "a", failed);
-    assert!(has_label(&h, &raw));
-    assert_eq!(text_sections(&h, &raw)[0].1, theme::ERROR);
-    assert!(!launch_disabled(&h, 0));
-}
-
-#[test]
-fn editing_an_account_clears_its_last_failure() {
-    let mut h = open(&two_accounts(), FakeEnv::default());
-    let raw = "server says no".to_owned();
-    let failed = LaunchStatus::Failed(Failure::Login(LoginError::Rejected { raw: raw.clone() }));
-    launch_status(&mut h, "a", failed);
-    click_nth(&mut h, &tr("button.edit"), 0);
-    replace_text(&mut h, &tr("accounts.field_password"), "fixed");
-    click_in_dialog(&mut h, &tr("accounts.edit_title"), &tr("button.save"));
-    verified(&mut h, Ok(AccountKind::Official));
-    assert!(!has_label(&h, &raw));
-}
-
-#[test]
-fn launch_button_requests_that_account() {
-    let mut h = open(&two_accounts(), FakeEnv::default());
-    click_nth(&mut h, &tr("button.launch"), 1);
-    assert!(
-        h.state()
-            .actions
-            .contains(&SettingsAction::LaunchAccounts(vec!["b".into()]))
-    );
 }
 
 #[test]
@@ -712,7 +608,15 @@ fn kind_correction_updates_the_badge_without_unsaved_changes() {
         &h,
         &card_label("alice", &[tr("accounts.kind_steam")])
     ));
-    assert!(has_label(&h, &tr("launch.kind_corrected")));
     assert!(!h.state().win.has_unsaved());
     assert_eq!(stored(&saved_cfg(&mut h))[0].kind, AccountKind::Steam);
+}
+
+#[test]
+fn accounts_page_has_no_launch_button_or_status_line() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    assert!(!has_label(&h, &tr("button.launch")));
+    launch_status(&mut h, "a", LaunchStatus::LoggingIn);
+    assert!(!has_label(&h, &status_text(&LaunchStatus::LoggingIn)));
+    assert!(!has_label(&h, &tr("button.launch")));
 }

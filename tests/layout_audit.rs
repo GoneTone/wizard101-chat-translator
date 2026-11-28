@@ -344,38 +344,6 @@ fn accounts_states(language: &'static str, size: Vec2, tag: &str) {
         });
     }
     save(&mut h, &format!("accounts_{tag}_list"));
-    {
-        let win = &mut h.state_mut().win;
-        // 兩筆下載進度相隔超過取樣間隔，才量得到速度、畫出最寬的一行
-        let now = Instant::now();
-        for (secs, done) in [(0, 400 << 20), (2, 520 << 20)] {
-            let status = Some(PatchStatus::Downloading {
-                done,
-                total: 3 << 30,
-            });
-            let at = now + Duration::from_secs(secs);
-            win.set_patch_status(InstallSource::Official, status, at);
-        }
-        let checking = PatchStatus::Checking {
-            done: 2310,
-            total: 3735,
-        };
-        let at = now + Duration::from_secs(2);
-        win.set_patch_status(InstallSource::Steam, Some(checking), at);
-    }
-    save(&mut h, &format!("accounts_{tag}_updating"));
-    {
-        let win = &mut h.state_mut().win;
-        let patch = |source, status| SettingsEvent::PatchStatus { source, status };
-        let outdated = PatchStatus::Failed(PatchFailure::SteamOutdated);
-        win.apply(&patch(InstallSource::Steam, Some(outdated)));
-        win.apply(&patch(InstallSource::Official, None));
-        win.apply(&SettingsEvent::LaunchStatus {
-            id: "b".into(),
-            status: LaunchStatus::Failed(Failure::Patch),
-        });
-    }
-    save(&mut h, &format!("accounts_{tag}_steam_outdated"));
     // 最小尺寸下〔編輯〕在可見範圍外：先捲過去畫一幀，點擊才落在按鈕的新位置
     let edit = tr("button.edit");
     let first = h
