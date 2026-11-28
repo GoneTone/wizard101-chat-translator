@@ -14,11 +14,14 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::w;
+use zeroize::Zeroizing;
 
 use crate::config::services::{LOCAL_PROVIDER, ServiceSpec};
 use crate::input::dispatcher::SharedDispatcher;
 use crate::input::recorder::{Recording, record};
+use crate::launcher::accounts::AccountKind;
 use crate::launcher::install::{self, Install, InstallSource};
+use crate::launcher::login::{self, LoginError};
 use crate::launcher::orchestrate::LaunchStatus;
 use crate::launcher::patch::PatchStatus;
 use crate::launcher::running;
@@ -67,6 +70,30 @@ pub trait SettingsEnv {
     fn detect_installs(&self);
     /// 跳出選資料夾的對話框，選完或取消後投遞 `GameFolderPicked`。
     fn pick_game_folder(&self, round: u64);
+    /// 在背景驗證帳號密碼並判斷帳號類型，完成後投遞 `AccountVerified`。
+    ///
+    /// `confirmed` 為 `false` 時先重新掃描執行中帳號，名稱在裡面就不登入、直接回 `VerifyError::Running`。
+    fn verify_account(
+        &self,
+        round: u64,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    );
+}
+
+/// 帳號驗證沒能得出類型的原因。
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerifyError {
+    /// 這個帳號正在遊戲中，登入會把它踢下線。
+    Running,
+    /// 登入失敗。
+    Login(LoginError),
+}
+
+/// `names` 裡有沒有 `name`（不分 ASCII 大小寫）。
+pub fn is_running(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// `SettingsEnv` 背景工作的結果。
@@ -99,6 +126,11 @@ pub enum SettingsEvent {
     InstallsDetected { installs: Vec<Install> },
     /// 執行中遊戲用戶端的帳號名。
     RunningAccounts { names: Vec<String> },
+    /// 帳號驗證結束：成功帶回帳號類型。
+    AccountVerified {
+        round: u64,
+        result: Result<AccountKind, VerifyError>,
+    },
     /// 某帳號的開啟進度有變（不論從開啟遊戲帳號視窗還是設定頁開啟）。
     LaunchStatus { id: String, status: LaunchStatus },
     /// 某份安裝的更新狀態有變；`None` 是收起。
@@ -381,6 +413,52 @@ impl SettingsEnv for RealEnv {
             }));
         });
     }
+
+    fn verify_account(
+        &self,
+        round: u64,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    ) {
+        self.post_later(
+            async move {
+                let running = !confirmed
+                    && tokio::task::spawn_blocking(running::running_accounts)
+                        .await
+                        .is_ok_and(|names| is_running(&names, &name));
+                let result = if running {
+                    log("[settings] account verification blocked: account is running");
+                    Err(VerifyError::Running)
+                } else {
+                    let machine = login::machine_id();
+                    login::verify_account(&name, &password, &machine)
+                        .await
+                        .map_err(VerifyError::Login)
+                };
+                let outcome = match &result {
+                    Ok(kind) => format!("{kind:?}"),
+                    Err(VerifyError::Running) => "Running".into(),
+                    Err(VerifyError::Login(e)) => {
+                        let debug = format!("{e:?}");
+                        debug
+                            .split([' ', '('])
+                            .next()
+                            .unwrap_or_default()
+                            .to_string()
+                    }
+                };
+                log(format!(
+                    "[settings] account verification finished: result={outcome}"
+                ));
+                SettingsEvent::AccountVerified { round, result }
+            },
+            move |message| SettingsEvent::AccountVerified {
+                round,
+                result: Err(VerifyError::Login(LoginError::Protocol(message))),
+            },
+        );
+    }
 }
 
 fn json_dialog() -> rfd::FileDialog {
@@ -457,6 +535,13 @@ mod tests {
 
     use super::*;
     use crate::input::dispatcher::Dispatcher;
+
+    #[test]
+    fn running_check_ignores_ascii_case() {
+        let names = vec!["Alice".to_string()];
+        assert!(is_running(&names, "alice"));
+        assert!(!is_running(&names, "alicia"));
+    }
 
     #[test]
     fn a_panicking_task_still_delivers_its_failure_event() {

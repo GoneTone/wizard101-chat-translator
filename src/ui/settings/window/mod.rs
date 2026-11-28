@@ -234,6 +234,7 @@ impl SettingsWindow {
             }
             SettingsEvent::InstallsDetected { .. }
             | SettingsEvent::RunningAccounts { .. }
+            | SettingsEvent::AccountVerified { .. }
             | SettingsEvent::PatchStatus { .. } => self.accounts.apply(event),
             // 平台更正已由 app_main 寫進設定檔：草稿與「上次存下的值」一起改，不算未存的變更
             SettingsEvent::LaunchStatus { id, status } => {

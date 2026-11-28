@@ -137,6 +137,7 @@ impl Wizard {
             | SettingsEvent::GameFolderPicked { .. }
             | SettingsEvent::InstallsDetected { .. }
             | SettingsEvent::RunningAccounts { .. }
+            | SettingsEvent::AccountVerified { .. }
             | SettingsEvent::LaunchStatus { .. }
             | SettingsEvent::PatchStatus { .. }
             | SettingsEvent::LaunchAutoClose(_) => {}

@@ -39,6 +39,7 @@ use wizard101_chat_translator::ui::settings::theme;
 use wizard101_chat_translator::ui::settings_host::{
     SettingsHost, WindowOps, WizardHost, initial_size,
 };
+use zeroize::Zeroizing;
 
 /// 替身找到的設定視窗／精靈 HWND。
 const FAKE_HWND: isize = 0x5E77;
@@ -127,6 +128,15 @@ impl SettingsEnv for SharedEnv {
     }
     fn pick_game_folder(&self, round: u64) {
         self.0.pick_game_folder(round);
+    }
+    fn verify_account(
+        &self,
+        round: u64,
+        name: String,
+        password: Zeroizing<String>,
+        confirmed: bool,
+    ) {
+        self.0.verify_account(round, name, password, confirmed);
     }
 }
 
