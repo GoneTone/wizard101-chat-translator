@@ -91,6 +91,20 @@ pub enum VerifyError {
     Login(LoginError),
 }
 
+/// log 用的驗證結果標籤；只含種類，不含伺服器原文或帳密。
+fn outcome_label(result: &Result<AccountKind, VerifyError>) -> &'static str {
+    match result {
+        Ok(AccountKind::Official) => "Official",
+        Ok(AccountKind::Steam) => "Steam",
+        Err(VerifyError::Running) => "Running",
+        Err(VerifyError::Login(LoginError::Connect(_))) => "Connect",
+        Err(VerifyError::Login(LoginError::Rejected { .. })) => "Rejected",
+        Err(VerifyError::Login(LoginError::PlatformMismatch)) => "PlatformMismatch",
+        Err(VerifyError::Login(LoginError::WrongCredentials)) => "WrongCredentials",
+        Err(VerifyError::Login(LoginError::Protocol(_))) => "Protocol",
+    }
+}
+
 /// `names` 裡有沒有 `name`（不分 ASCII 大小寫）。
 pub fn is_running(names: &[String], name: &str) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -423,10 +437,17 @@ impl SettingsEnv for RealEnv {
     ) {
         self.post_later(
             async move {
-                let running = !confirmed
-                    && tokio::task::spawn_blocking(running::running_accounts)
-                        .await
-                        .is_ok_and(|names| is_running(&names, &name));
+                let running = if confirmed {
+                    false
+                } else {
+                    match tokio::task::spawn_blocking(running::running_accounts).await {
+                        Ok(names) => is_running(&names, &name),
+                        Err(e) => {
+                            log(format!("[settings] running account scan failed: {e}"));
+                            true
+                        }
+                    }
+                };
                 let result = if running {
                     log("[settings] account verification blocked: account is running");
                     Err(VerifyError::Running)
@@ -436,18 +457,7 @@ impl SettingsEnv for RealEnv {
                         .await
                         .map_err(VerifyError::Login)
                 };
-                let outcome = match &result {
-                    Ok(kind) => format!("{kind:?}"),
-                    Err(VerifyError::Running) => "Running".into(),
-                    Err(VerifyError::Login(e)) => {
-                        let debug = format!("{e:?}");
-                        debug
-                            .split([' ', '('])
-                            .next()
-                            .unwrap_or_default()
-                            .to_string()
-                    }
-                };
+                let outcome = outcome_label(&result);
                 log(format!(
                     "[settings] account verification finished: result={outcome}"
                 ));
@@ -541,6 +551,17 @@ mod tests {
         let names = vec!["Alice".to_string()];
         assert!(is_running(&names, "alice"));
         assert!(!is_running(&names, "alicia"));
+    }
+
+    #[test]
+    fn outcome_labels_carry_no_payload() {
+        assert_eq!(outcome_label(&Ok(AccountKind::Steam)), "Steam");
+        assert_eq!(outcome_label(&Err(VerifyError::Running)), "Running");
+        let rejected = Err(VerifyError::Login(LoginError::Rejected {
+            raw: "secret".into(),
+        }));
+        assert_eq!(outcome_label(&rejected), "Rejected");
+        assert!(!outcome_label(&rejected).contains("secret"));
     }
 
     #[test]
