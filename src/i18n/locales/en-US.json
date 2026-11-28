@@ -473,6 +473,7 @@
   "launch.failed_steam_timeout": "Timed out waiting for Steam",
   "launch.failed_connect": "Could not connect to the login server: {error}",
   "launch.failed_protocol": "Unexpected login response: {error}",
+  "launch.wrong_credentials": "Incorrect account name or password.",
   "launch.failed_client_missing": "Could not find the game client",
   "launch.failed_spawn": "Could not start the game: {error}"
 }

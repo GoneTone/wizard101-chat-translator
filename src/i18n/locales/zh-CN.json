@@ -473,6 +473,7 @@
   "launch.failed_steam_timeout": "等待 Steam 响应超时",
   "launch.failed_connect": "无法连接到登录服务器：{error}",
   "launch.failed_protocol": "登录响应格式不符：{error}",
+  "launch.wrong_credentials": "账号或密码错误。",
   "launch.failed_client_missing": "找不到游戏主程序",
   "launch.failed_spawn": "无法启动游戏：{error}"
 }

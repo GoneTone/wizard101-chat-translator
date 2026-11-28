@@ -15,7 +15,7 @@ use crate::i18n::t;
 use crate::launcher::Account;
 use crate::launcher::install::InstallSource;
 use crate::launcher::launch::LaunchError;
-use crate::launcher::login::LoginError;
+use crate::launcher::login::{LoginError, PLATFORM_MISMATCH};
 use crate::launcher::orchestrate::{Failure, LaunchStatus};
 use crate::launcher::steam::SteamError;
 use crate::logs::log;
@@ -59,12 +59,21 @@ pub fn failure_text(failure: &Failure) -> String {
         }
         Failure::Steam(SteamError::NoSession) => t("launch.failed_steam_no_session", &[]),
         Failure::Steam(SteamError::Timeout) => t("launch.failed_steam_timeout", &[]),
-        Failure::Login(LoginError::Connect(e)) => with_error("launch.failed_connect", e),
-        Failure::Login(LoginError::Rejected { raw }) => raw.clone(),
-        Failure::Login(LoginError::Protocol(e)) => with_error("launch.failed_protocol", e),
+        Failure::Login(e) => login_error_text(e),
         Failure::Launch(LaunchError::ClientMissing) => t("launch.failed_client_missing", &[]),
         Failure::Launch(LaunchError::Spawn(e)) => with_error("launch.failed_spawn", e),
         Failure::Patch => t("launch.not_started", &[]),
+    }
+}
+
+/// 登入失敗的顯示文字；伺服器的其他拒絕原因直接是原文。
+pub fn login_error_text(e: &LoginError) -> String {
+    match e {
+        LoginError::Connect(e) => t("launch.failed_connect", &[("error", e)]),
+        LoginError::Protocol(e) => t("launch.failed_protocol", &[("error", e)]),
+        LoginError::WrongCredentials => t("launch.wrong_credentials", &[]),
+        LoginError::PlatformMismatch => PLATFORM_MISMATCH.into(),
+        LoginError::Rejected { raw } => raw.clone(),
     }
 }
 
@@ -228,4 +237,25 @@ fn selection_changed(list: &LaunchList) -> LaunchAction {
         ids.len()
     ));
     LaunchAction::SelectionChanged(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_errors_map_to_their_texts() {
+        assert_eq!(
+            login_error_text(&LoginError::WrongCredentials),
+            t("launch.wrong_credentials", &[])
+        );
+        let banned = LoginError::Rejected {
+            raw: "Banned".into(),
+        };
+        assert_eq!(login_error_text(&banned), "Banned");
+        assert_eq!(
+            login_error_text(&LoginError::PlatformMismatch),
+            "AccountClientMismatch"
+        );
+    }
 }

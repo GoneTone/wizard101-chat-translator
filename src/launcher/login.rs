@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use super::wire::{
     self, MAX_RESPONSE_FRAMES, MESSAGE_PREFIX, Offer, WireError, u16_at, u32_at, u64_at,
 };
-use super::{SteamTicket, reg_string};
+use super::{AccountKind, SteamTicket, reg_string};
 use crate::config::local_state_dir;
 use crate::logs::log;
 use crate::util::{hex, random_u64, unhex};
@@ -52,6 +52,11 @@ pub struct LoginOutcome {
     pub ck2: String,
 }
 
+/// 伺服器以此原因拒絕：帳號類型與登入方式不符。
+pub const PLATFORM_MISMATCH: &str = "AccountClientMismatch";
+/// 伺服器以此原因拒絕：帳號或密碼錯誤。
+pub const WRONG_CREDENTIALS: &str = "WebAuthBase::ProcessRequest: result is FAIL";
+
 /// 登入失敗；訊息不含帳密、ck2 或票據。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginError {
@@ -59,6 +64,10 @@ pub enum LoginError {
     Connect(String),
     /// 伺服器拒絕登入；`raw` 是伺服器回的原因原文（沒有原文時為錯誤碼），直接顯示給使用者。
     Rejected { raw: String },
+    /// 帳號類型與所用登入方式不符（官網帳號用 Steam 登入，或反之）。
+    PlatformMismatch,
+    /// 帳號或密碼錯誤。
+    WrongCredentials,
     /// 回應格式不符預期（協定可能已變更）。
     Protocol(String),
 }
@@ -203,12 +212,16 @@ fn parse_auth_response(body: &[u8], offer: &Offer) -> Option<Result<LoginOutcome
         log(format!(
             "[login] server rejected sign-in: error=0x{error:x}, reason={reason:?}"
         ));
-        let raw = if reason.is_empty() {
-            format!("0x{error:x}")
-        } else {
-            reason.to_string()
-        };
-        return Some(Err(LoginError::Rejected { raw }));
+        return Some(Err(match reason {
+            PLATFORM_MISMATCH => LoginError::PlatformMismatch,
+            WRONG_CREDENTIALS => LoginError::WrongCredentials,
+            "" => LoginError::Rejected {
+                raw: format!("0x{error:x}"),
+            },
+            _ => LoginError::Rejected {
+                raw: reason.to_string(),
+            },
+        }));
     }
     let invalid = || Some(Err(protocol("server returned no valid session")));
     let user_id = u64_at(body, 12)?;
@@ -288,6 +301,26 @@ pub async fn sign_in(
         log(format!("[login] sign-in failed: {e:?}"));
     }
     result
+}
+
+/// 登入結果換成帳號類型：成功是官網帳號，平台不符代表 Steam 帳號，其餘錯誤原樣回傳。
+pub fn kind_from_sign_in(
+    result: Result<LoginOutcome, LoginError>,
+) -> Result<AccountKind, LoginError> {
+    match result {
+        Ok(_) => Ok(AccountKind::Official),
+        Err(LoginError::PlatformMismatch) => Ok(AccountKind::Steam),
+        Err(e) => Err(e),
+    }
+}
+
+/// 不帶 Steam 票據試登入，由結果判斷帳號類型；成功取得的 ck2 直接丟棄。
+pub async fn verify_account(
+    account: &str,
+    password: &str,
+    machine: &str,
+) -> Result<AccountKind, LoginError> {
+    kind_from_sign_in(sign_in(account, password, machine, None).await)
 }
 
 /// MAC 位址轉成 MachineID GID：前 6 bytes 當 48 位元大端數字，不足補 0。
@@ -487,19 +520,44 @@ mod tests {
     }
 
     #[test]
-    fn auth_response_surfaces_server_reason() {
-        let body = response_body(0x0d, 0, b"", "AccountClientMismatch");
+    fn auth_response_classifies_known_reasons() {
+        let reject = |reason| {
+            parse_auth_response(&response_body(0x0d, 0, b"", reason), &OFFER).and_then(Result::err)
+        };
         assert_eq!(
-            parse_auth_response(&body, &OFFER).and_then(Result::err),
+            reject("AccountClientMismatch"),
+            Some(LoginError::PlatformMismatch)
+        );
+        assert_eq!(
+            reject(" WebAuthBase::ProcessRequest: result is FAIL "),
+            Some(LoginError::WrongCredentials)
+        );
+        assert_eq!(
+            reject("Something AccountClientMismatch"),
             Some(LoginError::Rejected {
-                raw: "AccountClientMismatch".into()
+                raw: "Something AccountClientMismatch".into()
             })
         );
-        let body = response_body(0x0d, 0, b"", "");
+        assert_eq!(reject(""), Some(LoginError::Rejected { raw: "0xd".into() }));
+    }
+
+    #[test]
+    fn sign_in_result_decides_the_account_kind() {
+        let ok = Ok(LoginOutcome {
+            user_id: "1".into(),
+            ck2: "x".into(),
+        });
+        assert_eq!(kind_from_sign_in(ok), Ok(AccountKind::Official));
         assert_eq!(
-            parse_auth_response(&body, &OFFER).and_then(Result::err),
-            Some(LoginError::Rejected { raw: "0xd".into() })
+            kind_from_sign_in(Err(LoginError::PlatformMismatch)),
+            Ok(AccountKind::Steam)
         );
+        assert_eq!(
+            kind_from_sign_in(Err(LoginError::WrongCredentials)),
+            Err(LoginError::WrongCredentials)
+        );
+        let connect = LoginError::Connect("timed out".into());
+        assert_eq!(kind_from_sign_in(Err(connect.clone())), Err(connect));
     }
 
     #[test]
