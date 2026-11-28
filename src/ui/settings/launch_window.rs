@@ -66,6 +66,7 @@ pub fn failure_text(failure: &Failure) -> String {
         Failure::Login(e) => login_error_text(e),
         Failure::Launch(LaunchError::ClientMissing) => t("launch.failed_client_missing", &[]),
         Failure::Launch(LaunchError::Spawn(e)) => with_error("launch.failed_spawn", e),
+        Failure::KindCorrected(_) => t("launch.kind_corrected", &[]),
         Failure::Patch => t("launch.not_started", &[]),
     }
 }

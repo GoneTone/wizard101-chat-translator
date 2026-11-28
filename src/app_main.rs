@@ -35,7 +35,9 @@ use crate::input::dispatcher::SharedDispatcher;
 use crate::input::hook::KeyboardHook;
 use crate::input::hotkeys::{Registration, register_hotkey};
 use crate::launcher::Account;
-use crate::launcher::accounts::{set_launch_auto_close, set_launch_selection, stored};
+use crate::launcher::accounts::{
+    correct_kind, set_launch_auto_close, set_launch_selection, stored,
+};
 use crate::launcher::install::{detect_installs, installs_with};
 use crate::launcher::launch::LaunchError;
 use crate::launcher::orchestrate::{
@@ -583,14 +585,17 @@ pub fn launch_actions(
             );
             report_save(&ui, saved.is_ok());
         }
-        LaunchAction::Launch(ids) => launch(&settings, &rt, &ui, &in_flight, &patch_gate, &ids),
+        LaunchAction::Launch(ids) => {
+            launch(&settings, &path, &rt, &ui, &in_flight, &patch_gate, &ids)
+        }
         // App 自己開設定視窗
         LaunchAction::AddAccount => {}
     }
 }
 
 fn launch(
-    settings: &RwLock<Config>,
+    settings: &Arc<RwLock<Config>>,
+    path: &Path,
     rt: &Handle,
     ui: &UiPoster,
     in_flight: &Arc<Mutex<HashSet<String>>>,
@@ -621,6 +626,7 @@ fn launch(
         accounts.len()
     ));
     let (in_flight, ui, handle) = (Arc::clone(in_flight), ui.clone(), rt.clone());
+    let (settings, path) = (Arc::clone(settings), path.to_owned());
     let patch_gate = Arc::clone(patch_gate);
     rt.spawn(async move {
         // 偵測要探測各磁碟，不能卡住非同步執行緒
@@ -631,7 +637,7 @@ fn launch(
         .unwrap_or_default();
         let deps = SystemDeps {
             installs,
-            on_status: status_sink(ui.clone(), Arc::clone(&in_flight)),
+            on_status: status_sink(ui.clone(), Arc::clone(&in_flight), settings, path),
             on_patch: patch_sink(ui.clone()),
             patch_gate,
         };
@@ -689,9 +695,25 @@ fn claim(in_flight: &Mutex<HashSet<String>>, accounts: Vec<Account>) -> Vec<Acco
         .collect()
 }
 
-/// 進度送回 UI；帳號一有結果就放掉，同一批其他帳號還在跑時也能重開它。
-fn status_sink(ui: UiPoster, in_flight: Arc<Mutex<HashSet<String>>>) -> StatusSink {
+/// 進度送回 UI；帳號一有結果就放掉，同一批其他帳號還在跑時也能重開它。平台被更正的帳號先寫回設定再送結果。
+fn status_sink(
+    ui: UiPoster,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    settings: Arc<RwLock<Config>>,
+    path: PathBuf,
+) -> StatusSink {
     Box::new(move |id, status| {
+        if let LaunchStatus::Failed(Failure::KindCorrected(kind)) = status {
+            let saved = edit_then_save(
+                &settings,
+                "accounts",
+                |cfg| {
+                    correct_kind(cfg, id, *kind);
+                },
+                |cfg| save_config(&path, cfg),
+            );
+            report_save(&ui, saved.is_ok());
+        }
         if !status.in_progress() {
             lock(&in_flight).remove(id);
         }
@@ -1156,6 +1178,9 @@ pub fn open_messages_log(path: &Path) -> SharedWriter {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::load_config;
+    use crate::launcher::AccountKind;
+    use crate::launcher::accounts::store;
     use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
 
     use super::*;
@@ -1272,7 +1297,12 @@ mod tests {
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         claim(&in_flight, accounts(&["a", "b"]));
         let (ui, rx) = UiPoster::for_test();
-        let sink = status_sink(ui, Arc::clone(&in_flight));
+        let sink = status_sink(
+            ui,
+            Arc::clone(&in_flight),
+            Arc::default(),
+            PathBuf::from("unused.json"),
+        );
         let waiting = LaunchStatus::Waiting(InstallSource::Official);
         sink("a", &waiting);
         assert!(
@@ -1306,6 +1336,31 @@ mod tests {
                 UiEvent::LaunchStatus {
                     id: "a".into(),
                     status: failed
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_correction_is_saved_before_the_status_is_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let settings = Arc::new(RwLock::new(Config::new()));
+        store(&mut write(&settings), &accounts(&["a"]));
+        let (ui, rx) = UiPoster::for_test();
+        let sink = status_sink(ui, Arc::default(), Arc::clone(&settings), path.clone());
+        let status = LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam));
+        sink("a", &status);
+        assert_eq!(stored(&read(&settings))[0].kind, AccountKind::Steam);
+        assert_eq!(stored(&load_config(&path))[0].kind, AccountKind::Steam);
+        let posted: Vec<UiEvent> = rx.try_iter().collect();
+        assert_eq!(
+            posted,
+            [
+                UiEvent::ConfigSaved,
+                UiEvent::LaunchStatus {
+                    id: "a".into(),
+                    status
                 },
             ]
         );

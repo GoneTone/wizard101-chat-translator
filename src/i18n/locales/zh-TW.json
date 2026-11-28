@@ -466,6 +466,7 @@
   "patch.no_space": "磁碟空間不足：需要 {need} GB，剩 {free} GB",
   "patch.failed_io": "讀寫遊戲檔案失敗：{error}",
   "launch.failed_password": "無法解開儲存的密碼，請重新輸入",
+  "launch.kind_corrected": "已更正帳號類型，請再啟動一次。",
   "launch.failed_steam_not_running": "Steam 沒有啟動",
   "launch.failed_steam_unavailable": "無法載入 Steam 元件",
   "launch.failed_steam_init": "Steam 初始化失敗（{code}）",

@@ -67,6 +67,17 @@ pub fn store(cfg: &mut Config, accounts: &[Account]) {
     cfg.insert("accounts".into(), Value::Array(list));
 }
 
+/// 把 id 對應帳號的平台改成 `kind` 並寫回 config；找不到或平台本來就相同回 `false`。
+pub fn correct_kind(cfg: &mut Config, id: &str, kind: AccountKind) -> bool {
+    let mut accounts = stored(cfg);
+    let Some(account) = accounts.iter_mut().find(|a| a.id == id && a.kind != kind) else {
+        return false;
+    };
+    account.kind = kind;
+    store(cfg, &accounts);
+    true
+}
+
 /// 依 id 取代清單裡的同一筆帳號，沒有就加在最後。
 pub fn upsert(accounts: &mut Vec<Account>, account: Account) {
     match accounts.iter_mut().find(|a| a.id == account.id) {
@@ -222,6 +233,23 @@ mod tests {
         assert!(launch_auto_close(&cfg));
         set_launch_auto_close(&mut cfg, false);
         assert!(!launch_auto_close(&cfg));
+    }
+
+    #[test]
+    fn correct_kind_changes_only_that_account() {
+        let account = |id: &str| Account {
+            id: id.into(),
+            name: id.into(),
+            kind: AccountKind::Official,
+            password_dpapi: String::new(),
+        };
+        let mut cfg = Config::new();
+        store(&mut cfg, &[account("a"), account("b")]);
+        assert!(correct_kind(&mut cfg, "a", AccountKind::Steam));
+        assert_eq!(stored(&cfg)[0].kind, AccountKind::Steam);
+        assert_eq!(stored(&cfg)[1].kind, AccountKind::Official);
+        assert!(!correct_kind(&mut cfg, "a", AccountKind::Steam));
+        assert!(!correct_kind(&mut cfg, "missing", AccountKind::Steam));
     }
 
     #[test]
