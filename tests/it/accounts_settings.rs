@@ -390,6 +390,48 @@ fn saving_without_changes_closes_without_verifying() {
 }
 
 #[test]
+fn an_unchanged_save_keeps_a_platform_corrected_meanwhile() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    click_nth(&mut h, &tr("button.edit"), 0);
+    launch_status(
+        &mut h,
+        "a",
+        LaunchStatus::Failed(Failure::KindCorrected(AccountKind::Steam)),
+    );
+    click_in_dialog(&mut h, &tr("accounts.edit_title"), &tr("button.save"));
+    assert!(!dialog_open(&h, &tr("accounts.edit_title")));
+    assert!(commits(&h).is_empty());
+    assert!(has_label(
+        &h,
+        &card_label("alice", &[tr("accounts.kind_steam")])
+    ));
+    assert!(has_label(&h, &tr("launch.kind_corrected")));
+}
+
+#[test]
+fn a_result_after_a_confirmed_retry_is_cancelled_is_discarded() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    save_new_carol(&mut h);
+    verified(&mut h, Err(VerifyError::Running));
+    click_in_dialog(&mut h, &tr("dialog.confirm_title"), &tr("button.continue"));
+    assert_eq!(verifications(&h).len(), 2);
+    click_in_dialog(&mut h, &tr("accounts.new_title"), &tr("button.cancel"));
+    verified(&mut h, Ok(AccountKind::Official));
+    assert!(commits(&h).is_empty());
+}
+
+#[test]
+fn a_result_after_escape_is_discarded() {
+    let mut h = open(&two_accounts(), FakeEnv::default());
+    save_new_carol(&mut h);
+    h.key_press(egui::Key::Escape);
+    run(&mut h);
+    assert!(!dialog_open(&h, &tr("accounts.new_title")));
+    verified(&mut h, Ok(AccountKind::Official));
+    assert!(commits(&h).is_empty());
+}
+
+#[test]
 fn a_late_result_after_cancel_is_discarded() {
     let mut h = open(&two_accounts(), FakeEnv::default());
     save_new_carol(&mut h);

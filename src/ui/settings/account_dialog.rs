@@ -43,6 +43,8 @@ pub(super) struct AccountDialog {
     verify_error: Option<String>,
     /// 等使用者確認要不要登入正在遊戲中的帳號；帶著要送出的密碼。
     confirming: Option<Zeroizing<String>>,
+    /// 驗證中那一輪送出的密碼；回報帳號正在遊戲中時沿用來確認。
+    sent: Option<Zeroizing<String>>,
     /// 驗證出的類型；下一次 `show` 存檔。
     detected: Option<AccountKind>,
 }
@@ -76,6 +78,7 @@ impl AccountDialog {
             verification: Round::new("account verification"),
             verify_error: None,
             confirming: None,
+            sent: None,
             detected: None,
         }
     }
@@ -150,11 +153,17 @@ impl AccountDialog {
         let (ok, cancel) = shown.footer;
         if cancel || shown.cancel {
             self.verification.cancel();
+            self.sent = None;
             return Choice::Cancel;
         }
         if ok && valid && !busy {
+            // 不寫回開啟時的快照：對話框開著時平台可能已被啟動更正
             if self.unchanged() {
-                return Choice::Done(self.original.clone());
+                log(format!(
+                    "[settings] account {} unchanged, dialog closed",
+                    self.original.id
+                ));
+                return Choice::Cancel;
             }
             self.submit(env, launching);
         }
@@ -170,9 +179,10 @@ impl AccountDialog {
         if !self.verification.finish(round) {
             return;
         }
+        let sent = self.sent.take();
         match result {
             Ok(kind) => self.detected = Some(*kind),
-            Err(VerifyError::Running) => self.confirming = self.login_password(),
+            Err(VerifyError::Running) => self.confirming = sent,
             Err(VerifyError::Login(e)) => self.verify_error = Some(login_error_text(e)),
         }
     }
@@ -267,6 +277,7 @@ impl AccountDialog {
         ));
         let round = self.verification.start();
         let name = pystr::strip(&self.name).to_owned();
+        self.sent = Some(password.clone());
         env.verify_account(round, name, password, confirmed);
     }
 
