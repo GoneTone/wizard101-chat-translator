@@ -1,10 +1,10 @@
-//! 動態 wad（FileType 5）的更新：換上新檔頭，沿用舊檔裡沒變的元素，其餘補零留給遊戲邊玩邊抓。
+//! wad 的更新：依新檔頭沿用舊檔裡沒變的元素；一般 wad 只下載缺的元素，動態 wad（FileType 5）的缺漏補零留給遊戲邊玩邊抓。
 //!
 //! 本機的動態 wad 只有檔頭（元素目錄）與遊戲抓過的元素；`<wad>.utd` 列出內容有效的元素，
 //! 每筆 16 位元組 `{0, 位置, 存放大小, CRC}`，沒列到的由遊戲需要時再下載。
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -12,10 +12,11 @@ use flate2::read::GzDecoder;
 
 use super::PatchFailure;
 use super::cache::file_stamp;
-use super::crc::ki_crc;
-use super::fetch::{io_failure, with_suffix};
+use super::crc::{ki_crc, ki_crc_reader};
+use super::fetch::io_failure;
 use super::list::FileEntry;
 use crate::logs::log;
+use crate::util::with_suffix;
 
 const MAGIC: &[u8; 5] = b"KIWAD";
 /// 元素名稱長度上限；真實 wad 的路徑遠短於此，超過就當成壞資料。
@@ -124,7 +125,7 @@ fn utd_bytes(valid: &[&Element]) -> Vec<u8> {
 }
 
 /// 解壓下載的檔頭並驗長度與 CRC。
-fn read_header(gz: &Path, entry: &FileEntry) -> Result<Vec<u8>, PatchFailure> {
+pub fn read_header(gz: &Path, entry: &FileEntry) -> Result<Vec<u8>, PatchFailure> {
     let mut header = Vec::new();
     GzDecoder::new(File::open(gz).map_err(io_failure)?)
         .take(u64::from(entry.header_size) + 1)
@@ -150,7 +151,161 @@ fn read_header(gz: &Path, entry: &FileEntry) -> Result<Vec<u8>, PatchFailure> {
     Ok(header)
 }
 
-/// 用下載的檔頭 `gz` 重建 `dest`（先寫到 `work`），換上後寫新的 `.utd`；回新檔的 `file_stamp`。
+/// 依新檔頭組好的暫存檔：內容已有效的元素與還缺的元素。
+pub struct Prepared {
+    valid: Vec<Element>,
+    missing: Vec<Element>,
+}
+
+impl Prepared {
+    /// 還缺的位元組數。
+    pub fn missing_bytes(&self) -> u64 {
+        self.missing.iter().map(|e| u64::from(e.stored)).sum()
+    }
+
+    /// 要下載的範圍：相鄰的缺漏元素合併，每段最多 `cap` 位元組。
+    pub fn ranges(&self, cap: u64) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut missing: Vec<&Element> = self.missing.iter().filter(|e| e.stored > 0).collect();
+        missing.sort_by_key(|e| e.offset);
+        for e in missing {
+            let (start, len) = (u64::from(e.offset), u64::from(e.stored));
+            match spans.last_mut() {
+                Some((s, l)) if *s + *l == start => *l += len,
+                _ => spans.push((start, len)),
+            }
+        }
+        spans
+            .into_iter()
+            .flat_map(|(start, len)| {
+                (0..len.div_ceil(cap)).map(move |i| (start + i * cap, cap.min(len - i * cap)))
+            })
+            .collect()
+    }
+}
+
+/// 依新檔頭組出 `work`：寫入檔頭並撐到完整大小；`work` 裡 CRC 已對的元素保留（續傳），
+/// 舊檔 `dest` 裡同名、大小相同且 CRC 對的元素照搬，其餘留給呼叫端處理。
+pub fn prepare(
+    entry: &FileEntry,
+    header: &[u8],
+    work: &Path,
+    dest: &Path,
+) -> Result<Prepared, PatchFailure> {
+    let bad_header =
+        |e: String| PatchFailure::Protocol(format!("bad wad header for {}: {e}", entry.src));
+    let elements = read_toc(&mut &header[..]).map_err(|e| bad_header(e.to_string()))?;
+    check_layout(&elements, entry.header_size, entry.size).map_err(bad_header)?;
+
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(work)
+        .map_err(io_failure)?;
+    let had = out.metadata().map_err(io_failure)?.len();
+    out.write_all(header).map_err(io_failure)?;
+    out.set_len(u64::from(entry.size)).map_err(io_failure)?;
+    let mut old = File::open(dest).ok();
+    let reusable = old_elements(old.as_mut());
+    let (mut valid, mut missing) = (Vec::new(), Vec::new());
+    let mut resumed = 0usize;
+    for e in elements {
+        let end = u64::from(e.offset) + u64::from(e.stored);
+        if end <= had && crc_at(&mut out, e.offset, e.stored).ok() == Some(e.crc) {
+            resumed += 1;
+            valid.push(e);
+            continue;
+        }
+        let reused = match (reusable.get(&e.name), old.as_mut()) {
+            (Some(prev), Some(file)) if (prev.size, prev.stored) == (e.size, e.stored) => {
+                // 補零或讀不到的元素 CRC 對不上，自然不會沿用
+                crc_at(file, prev.offset, e.stored).ok() == Some(e.crc)
+                    && copy_at(file, prev.offset, &mut out, e.offset, e.stored)
+                        .map(|()| true)
+                        .map_err(io_failure)?
+            }
+            _ => false,
+        };
+        if reused {
+            valid.push(e);
+        } else {
+            missing.push(e);
+        }
+    }
+    out.sync_all().map_err(io_failure)?;
+    log(format!(
+        "[patch] prepared {}: {} element(s), {} resumed, {} reused, {} missing",
+        entry.src,
+        valid.len() + missing.len(),
+        resumed,
+        valid.len() - resumed,
+        missing.len()
+    ));
+    Ok(Prepared { valid, missing })
+}
+
+/// `file` 從 `offset` 起 `len` 位元組的 CRC；讀不滿算錯。串流計算，大元素也不整個讀進記憶體。
+fn crc_at(file: &mut File, offset: u32, len: u32) -> io::Result<u32> {
+    file.seek(SeekFrom::Start(u64::from(offset)))?;
+    let mut part = file.take(u64::from(len));
+    let crc = ki_crc_reader(&mut part)?;
+    if part.limit() != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(crc)
+}
+
+/// 把 `from` 的 `from_offset` 起 `len` 位元組串流複製到 `to` 的 `to_offset`。
+fn copy_at(
+    from: &mut File,
+    from_offset: u32,
+    to: &mut File,
+    to_offset: u32,
+    len: u32,
+) -> io::Result<()> {
+    from.seek(SeekFrom::Start(u64::from(from_offset)))?;
+    to.seek(SeekFrom::Start(u64::from(to_offset)))?;
+    if io::copy(&mut from.take(u64::from(len)), to)? != u64::from(len) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// 把下載到的一段寫進 `work` 的 `offset`。
+pub fn write_at(work: &Path, offset: u64, bytes: &[u8]) -> Result<(), PatchFailure> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(work)
+        .map_err(io_failure)?;
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|()| file.sync_data())
+        .map_err(io_failure)
+}
+
+/// 下載完的缺漏元素逐一驗 CRC；有錯就回 `Download`，重試時 `prepare` 會保留驗過的部分。
+pub fn verify_missing(prepared: &Prepared, work: &Path) -> Result<(), PatchFailure> {
+    let mut file = File::open(work).map_err(io_failure)?;
+    // 空元素沒有內容可下載，整檔 CRC 會把關
+    for e in prepared.missing.iter().filter(|e| e.stored > 0) {
+        let crc = crc_at(&mut file, e.offset, e.stored).map_err(io_failure)?;
+        if crc != e.crc {
+            log(format!(
+                "[patch] downloaded element CRC mismatch: element={} offset={} size={} expected_crc={:08x} actual_crc={crc:08x}",
+                e.name, e.offset, e.stored, e.crc
+            ));
+            return Err(PatchFailure::Download(format!(
+                "CRC mismatch for element {} at {}",
+                e.name, e.offset
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 動態 wad：缺的元素維持補零留給遊戲抓，換上 `work` 後寫新的 `.utd`；回新檔的 `file_stamp`。
 pub fn rebuild(
     entry: &FileEntry,
     gz: &Path,
@@ -158,48 +313,10 @@ pub fn rebuild(
     dest: &Path,
 ) -> Result<(u64, u64), PatchFailure> {
     let header = read_header(gz, entry)?;
-    let elements = read_toc(&mut header.as_slice())
-        .map_err(|e| PatchFailure::Protocol(format!("bad wad header for {}: {e}", entry.src)))?;
-    check_layout(&elements, entry.header_size, entry.size)
-        .map_err(|e| PatchFailure::Protocol(format!("bad wad header for {}: {e}", entry.src)))?;
-
-    let mut old = File::open(dest).ok();
-    let reusable = old_elements(old.as_mut());
-    let mut out = File::create(work).map_err(io_failure)?;
-    out.write_all(&header).map_err(io_failure)?;
-    out.set_len(u64::from(entry.size)).map_err(io_failure)?;
-    let mut valid = Vec::new();
-    let mut buf = Vec::new();
-    for e in &elements {
-        let Some(prev) = reusable.get(&e.name) else {
-            continue;
-        };
-        let Some(file) = old.as_mut() else {
-            continue;
-        };
-        if (prev.size, prev.stored) != (e.size, e.stored) {
-            continue;
-        }
-        buf.resize(e.stored as usize, 0);
-        let read = file
-            .seek(SeekFrom::Start(u64::from(prev.offset)))
-            .and_then(|_| file.read_exact(&mut buf));
-        // 補零或讀不到的元素 CRC 對不上，自然不會沿用
-        if read.is_ok() && ki_crc(&buf) == e.crc {
-            out.seek(SeekFrom::Start(u64::from(e.offset)))
-                .and_then(|_| out.write_all(&buf))
-                .map_err(io_failure)?;
-            valid.push(e);
-        }
-    }
-    out.sync_all().map_err(io_failure)?;
-    drop((out, old));
-    log(format!(
-        "[patch] rebuilt {}: {} element(s), {} reused",
-        entry.src,
-        elements.len(),
-        valid.len()
-    ));
+    // 動態 wad 每次都從頭組，免得沿用到上次換檔失敗留下的元素
+    let _ = fs::remove_file(work);
+    let prepared = prepare(entry, &header, work, dest)?;
+    let valid: Vec<&Element> = prepared.valid.iter().collect();
 
     // 先刪舊 .utd 再換檔：中斷時不會留下新目錄配舊清單
     let utd = utd_path(dest);
@@ -362,6 +479,51 @@ pub(crate) mod tests {
             crc: 7,
         };
         assert_eq!(got, [want]);
+    }
+
+    /// 相鄰的缺漏元素合併成一段，超過上限就切開；空元素不下載。
+    #[test]
+    fn ranges_merge_adjacent_elements_and_split_at_the_cap() {
+        let e = |offset, stored| Element {
+            name: String::new(),
+            offset,
+            size: stored,
+            stored,
+            crc: 0,
+        };
+        let prepared = Prepared {
+            valid: vec![],
+            missing: vec![e(30, 5), e(10, 10), e(20, 10), e(40, 0), e(50, 3)],
+        };
+        assert_eq!(prepared.missing_bytes(), 28);
+        assert_eq!(
+            prepared.ranges(8),
+            [(10, 8), (18, 8), (26, 8), (34, 1), (50, 3)]
+        );
+    }
+
+    /// 重試時暫存裡 CRC 已對的元素保留，不用再抓。
+    #[test]
+    fn prepare_resumes_verified_elements_from_the_work_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dest, work) = (dir.path().join("m.wad"), dir.path().join("w"));
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        let mut half = full.clone();
+        half[header_len + 4..].fill(0);
+        fs::write(&work, &half).unwrap();
+        let entry = FileEntry {
+            file_type: crate::launcher::patch::list::WAD,
+            ..entry(&full, header_len)
+        };
+
+        let prepared = prepare(&entry, &full[..header_len], &work, &dest).unwrap();
+        assert_eq!(prepared.valid.len(), 1);
+        assert_eq!(prepared.missing.len(), 1);
+        assert_eq!(prepared.missing[0].name, "b");
+        assert!(verify_missing(&prepared, &work).is_err());
+        write_at(&work, (header_len + 4) as u64, b"BBBB").unwrap();
+        verify_missing(&prepared, &work).unwrap();
+        assert_eq!(fs::read(&work).unwrap(), full);
     }
 
     /// 伺服器檔頭裡的元素超出檔案範圍就拒絕，不照著寫。

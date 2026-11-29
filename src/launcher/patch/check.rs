@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use super::crc::{ki_crc, ki_crc_reader};
 use super::fetch::{self, install_file};
 use super::list::{DYNAMIC_WAD, FileEntry, parse_file_list, read_local_packages, select};
 use super::server::{self, ListLocation};
-use super::url::{file_url, is_gzip};
+use super::url::{file_url, header_url, is_gzip};
+use super::wad;
 use crate::launcher::install::{Install, InstallSource};
 use crate::launcher::running;
 use crate::local::download::{self, FREE_SPACE_MARGIN};
@@ -56,6 +58,14 @@ pub trait PatchEnv: Sync {
         done: &AtomicU64,
         limit: Option<u64>,
     ) -> impl Future<Output = Result<(), PatchFailure>> + Send;
+    /// 用 Range 下載 `url` 從 `start` 起的 `len` 位元組，每塊累加 `done`；伺服器不理 Range（回 200）時回 `None`。
+    fn fetch_range(
+        &self,
+        url: &str,
+        start: u64,
+        len: u64,
+        done: &AtomicU64,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, PatchFailure>> + Send;
     fn install_busy(&self, root: &Path) -> impl Future<Output = bool> + Send;
     fn free_space(&self, dir: &Path) -> Result<u64, PatchFailure>;
     /// 算檔案 CRC 的函式；測試換成會模擬檔案被鎖住的版本。
@@ -97,6 +107,16 @@ impl PatchEnv for SystemPatchEnv {
         limit: Option<u64>,
     ) -> Result<(), PatchFailure> {
         fetch::fetch_to(&self.http, url, temp, done, limit).await
+    }
+
+    async fn fetch_range(
+        &self,
+        url: &str,
+        start: u64,
+        len: u64,
+        done: &AtomicU64,
+    ) -> Result<Option<Vec<u8>>, PatchFailure> {
+        fetch::fetch_range(&self.http, url, start, len, done).await
     }
 
     async fn install_busy(&self, root: &Path) -> bool {
@@ -183,16 +203,29 @@ pub async fn check_install<E: PatchEnv>(
 
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 暫時性失敗後每次重試前等的時間；用完就放棄。
-const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// 暫時性失敗後每次重試前等的時間；連續 12 次沒有進展就放棄。
+const RETRY_DELAYS: [Duration; 12] = {
+    let s = Duration::from_secs;
+    [
+        s(1),
+        s(2),
+        s(3),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+        s(5),
+    ]
+};
+/// 一般 wad 每個 Range 請求的上限；中斷時只重抓沒寫完的那段。
+const RANGE_CHUNK: u64 = 8 << 20;
 
-/// 暫時性失敗（`Download`／`Io`）且還有次數時記 log、清掉 `dest` 的暫存並等一下；回 `true` 表示要再試。
-async fn retry<T>(
-    retried: &mut usize,
-    src: &str,
-    dest: &Path,
-    result: &Result<T, PatchFailure>,
-) -> bool {
+/// 暫時性失敗（`Download`／`Io`）且還有次數時記 log 並等一下；回 `true` 表示要再試（暫存保留，下次接著下載）。
+async fn retry<T>(retried: &mut usize, src: &str, result: &Result<T, PatchFailure>) -> bool {
     let (Err(e @ (PatchFailure::Download(_) | PatchFailure::Io(_))), Some(&delay)) =
         (result, RETRY_DELAYS.get(*retried))
     else {
@@ -203,9 +236,120 @@ async fn retry<T>(
         "[patch] retry {retried}/{} for {src}: {e:?}",
         RETRY_DELAYS.len()
     ));
-    fetch::remove_temps(dest);
     tokio::time::sleep(delay).await;
     true
+}
+
+/// 一般 wad 在這次檢查裡已寫進重組暫存的範圍，重試時跳過；伺服器不理 Range 時改成整檔續傳。
+#[derive(Default)]
+struct WadResume {
+    written: Vec<(u64, u64)>,
+    whole: bool,
+}
+
+impl WadResume {
+    /// 重試時留得住的位元組數，用來判斷這次失敗前有沒有進展；暫存被丟掉就是 0。
+    fn kept(&self, work: &Path) -> u64 {
+        match fs::metadata(work) {
+            Err(_) => 0,
+            Ok(meta) if self.whole => meta.len(),
+            Ok(_) => self.written.iter().map(|(_, len)| len).sum(),
+        }
+    }
+
+    /// `start` 起 `len` 位元組裡還沒寫過的部分。
+    fn uncovered(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        let mut covered: Vec<(u64, u64)> = self
+            .written
+            .iter()
+            .map(|&(s, l)| (s.max(start), (s + l).min(end)))
+            .filter(|(s, e)| s < e)
+            .collect();
+        covered.sort_unstable();
+        let (mut at, mut out) = (start, Vec::new());
+        for (s, e) in covered {
+            if s > at {
+                out.push((at, s - at));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+        out
+    }
+}
+
+/// 一般 wad：抓檔頭、沿用沒變的元素，只用 Range 下載缺的部分到重組暫存；中斷時保留暫存，重試時從驗過的元素與寫過的範圍接著抓。
+async fn fetch_wad<E: PatchEnv>(
+    env: &E,
+    url: &str,
+    entry: &FileEntry,
+    dest: &Path,
+    done: &AtomicU64,
+    resume: &mut WadResume,
+) -> Result<(), PatchFailure> {
+    let (temp, work) = (fetch::temp_path(dest), fetch::decoded_path(dest));
+    if !work.exists() {
+        *resume = WadResume::default();
+    }
+    let size = u64::from(entry.size);
+    if resume.whole {
+        return env.fetch(url, &work, done, Some(size)).await;
+    }
+    let read = |entry: &FileEntry, temp: &Path| {
+        let (e, t) = (entry.clone(), temp.to_path_buf());
+        blocking(move || wad::read_header(&t, &e))
+    };
+    let header = match read(entry, &temp).await {
+        Ok(header) => header,
+        Err(_) => {
+            // 檔頭只有幾 MB：不完整就整個重抓
+            let _ = fs::remove_file(&temp);
+            let header_size = u64::from(entry.header_size);
+            let limit = Some(header_size + header_size / 100 + 1024);
+            env.fetch(&header_url(url), &temp, &AtomicU64::new(0), limit)
+                .await?;
+            read(entry, &temp).await?
+        }
+    };
+    let (e, w, d) = (entry.clone(), work.clone(), dest.to_path_buf());
+    let prepared = Arc::new(blocking(move || wad::prepare(&e, &header, &w, &d)).await?);
+    let base = done.load(Ordering::Relaxed);
+    done.fetch_add(
+        size.saturating_sub(prepared.missing_bytes()),
+        Ordering::Relaxed,
+    );
+    for (start, len) in prepared.ranges(RANGE_CHUNK) {
+        let todo = resume.uncovered(start, len);
+        // 這次跳過的範圍上次已寫好，進度要算進去
+        let skipped = len - todo.iter().map(|(_, l)| l).sum::<u64>();
+        done.fetch_add(skipped, Ordering::Relaxed);
+        for (start, len) in todo {
+            let Some(bytes) = env.fetch_range(url, start, len, done).await? else {
+                log(format!(
+                    "[patch] server ignored Range for {}; downloading the whole file",
+                    entry.src
+                ));
+                resume.whole = true;
+                resume.written.clear();
+                done.store(base, Ordering::Relaxed);
+                fs::remove_file(&work).map_err(io_failure(&work))?;
+                return env.fetch(url, &work, done, Some(size)).await;
+            };
+            let w = work.clone();
+            blocking(move || wad::write_at(&w, start, &bytes)).await?;
+            resume.written.push((start, len));
+        }
+    }
+    let (p, w) = (prepared.clone(), work.clone());
+    let verified = blocking(move || wad::verify_missing(&p, &w)).await;
+    if verified.is_err() {
+        // 寫過的範圍裡有錯的資料：全部重抓
+        resume.written.clear();
+    }
+    verified
 }
 
 fn io_failure(path: &Path) -> impl Fn(io::Error) -> PatchFailure + '_ {
@@ -338,7 +482,7 @@ async fn load_list<E: PatchEnv>(
             let mut retried = 0;
             loop {
                 let result = env.fetch(&loc.url, &temp, &AtomicU64::new(0), limit).await;
-                if !retry(&mut retried, &loc.url, &list_copy(root), &result).await {
+                if !retry(&mut retried, &loc.url, &result).await {
                     break result;
                 }
             }?;
@@ -502,12 +646,19 @@ async fn download<E: PatchEnv>(
         } else {
             size
         });
-        let mut retried = 0;
+        let (mut retried, mut kept_best) = (0, 0);
+        let mut resume = WadResume::default();
         let installed = loop {
             // 失敗那次已收到的位元組不算進進度
             done.store(finished, Ordering::Relaxed);
             let fetched = {
-                let fetch = env.fetch(&url, &temp, &done, limit);
+                let fetch = async {
+                    if entry.by_elements() {
+                        fetch_wad(env, &url, entry, &dest, &done, &mut resume).await
+                    } else {
+                        env.fetch(&url, &temp, &done, limit).await
+                    }
+                };
                 tokio::pin!(fetch);
                 loop {
                     tokio::select! {
@@ -528,12 +679,30 @@ async fn download<E: PatchEnv>(
                 }
                 Err(e) => Err(e),
             };
-            if !retry(&mut retried, &entry.src, &dest, &installed).await {
+            if installed.is_err() {
+                let kept = if entry.by_elements() {
+                    resume.kept(&fetch::decoded_path(&dest))
+                } else {
+                    fs::metadata(&temp).map_or(0, |m| m.len())
+                };
+                // 有進展就重新計算次數；只在超過目前最高紀錄時才算，紀錄有上限，所以一定會結束
+                if kept > kept_best {
+                    kept_best = kept;
+                    if retried > 0 {
+                        log(format!(
+                            "[patch] {} made progress ({kept} bytes kept); retry count reset",
+                            entry.src
+                        ));
+                    }
+                    retried = 0;
+                }
+            }
+            if !retry(&mut retried, &entry.src, &installed).await {
                 break installed;
             }
         };
         let stamp = installed.inspect_err(|e| {
-            let _ = fs::remove_file(&temp);
+            fetch::remove_temps(&dest);
             log(format!(
                 "[patch] download failed: file={} error={e:?}",
                 entry.src
@@ -626,7 +795,8 @@ impl Records {
 mod tests {
     use super::*;
     use crate::launcher::patch::fetch::tests::gzip;
-    use crate::launcher::patch::list::tests::{PKG_FIELDS, dynamic_row, row, schema};
+    use crate::launcher::patch::list::WAD;
+    use crate::launcher::patch::list::tests::{PKG_FIELDS, header_row, row, schema};
     use crate::launcher::patch::wad::tests::wad;
     use crate::launcher::patch::wad::utd_path as wad_utd;
     use std::sync::Mutex;
@@ -659,6 +829,10 @@ mod tests {
         busy: AtomicBool,
         /// 下載這個網址後遊戲被開起來。
         busy_after: Option<String>,
+        /// 伺服器不理 Range（回整檔）。
+        ranges_ignored: bool,
+        /// 失敗時暫存檔變長（模擬每次都收到更多再斷線）。
+        grow_on_failure: bool,
         free: u64,
         hasher: Hasher,
         fetched: Mutex<Vec<String>>,
@@ -687,6 +861,8 @@ mod tests {
                 saw_temp: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
                 busy_after: None,
+                ranges_ignored: false,
+                grow_on_failure: false,
                 free: u64::MAX,
                 hasher: file_crc,
                 fetched: Mutex::new(Vec::new()),
@@ -751,7 +927,13 @@ mod tests {
                 .get_mut(url)
                 .and_then(|errors| (!errors.is_empty()).then(|| errors.remove(0)));
             if let Some(failure) = failure {
-                fs::write(temp, b"partial").unwrap();
+                let mut kept = if self.grow_on_failure {
+                    fs::read(temp).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                kept.extend_from_slice(b"partial");
+                fs::write(temp, kept).unwrap();
                 done.fetch_add(7, Ordering::Relaxed);
                 return Err(failure);
             }
@@ -771,6 +953,36 @@ mod tests {
             fs::write(temp, body).map_err(|e| PatchFailure::Io(e.to_string()))?;
             done.fetch_add(body.len() as u64, Ordering::Relaxed);
             Ok(())
+        }
+
+        async fn fetch_range(
+            &self,
+            url: &str,
+            start: u64,
+            len: u64,
+            done: &AtomicU64,
+        ) -> Result<Option<Vec<u8>>, PatchFailure> {
+            let key = format!("{url} bytes={start}-{}", start + len - 1);
+            self.fetched.lock().unwrap().push(key.clone());
+            let failure = self
+                .failures
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .and_then(|errors| (!errors.is_empty()).then(|| errors.remove(0)));
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            let body = self
+                .bodies
+                .get(url)
+                .ok_or_else(|| PatchFailure::Download("HTTP 404".into()))?;
+            if self.ranges_ignored {
+                return Ok(None);
+            }
+            let bytes = body[start as usize..(start + len) as usize].to_vec();
+            done.fetch_add(len, Ordering::Relaxed);
+            Ok(Some(bytes))
         }
 
         async fn install_busy(&self, _root: &Path) -> bool {
@@ -902,18 +1114,510 @@ mod tests {
 
     /// 伺服器上一個動態 wad：完整內容與檔頭長度。
     fn dynamic_env(body: &[u8], header_len: usize) -> FakeEnv {
+        wad_env(DYNAMIC_WAD, body, header_len)
+    }
+
+    /// 伺服器上一個 wad（完整內容、檔頭、`.wad.hdr.gz`）。
+    fn wad_env(file_type: u32, body: &[u8], header_len: usize) -> FakeEnv {
         let mut env = FakeEnv::new(&[("Base", "Data/m.wad", body)]);
         let mut list = 1u32.to_le_bytes().to_vec();
         list.extend(schema("Base", &PKG_FIELDS));
         let header = (header_len as u32, ki_crc(&body[..header_len]));
-        list.extend(dynamic_row(
+        let size = body.len() as u32;
+        list.extend(header_row(
             "Data/m.wad",
-            body.len() as u32,
+            file_type,
+            size,
             ki_crc(body),
             header,
         ));
         env.set_list(list);
+        env.bodies.insert(
+            format!("{PREFIX}/Data/m.wad.hdr.gz"),
+            gzip(&body[..header_len]),
+        );
         env
+    }
+
+    const WAD_URL: &str = "http://files/Data/m.wad";
+
+    /// 一般 wad：只抓檔頭與變動的元素，沒變的照搬，整檔吻合清單後換上並刪掉 `.utd`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_official_wad_downloads_only_changed_elements() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC")], &[]);
+        let dest = put(dir.path(), "Data/m.wad", &old);
+        fs::write(wad_utd(&dest), b"x").unwrap();
+        let new_elements: [(&str, &[u8]); 3] = [("a", b"AAAA"), ("b", b"bbbb"), ("c", b"CCCC")];
+        let (full, header_len) = wad(&new_elements, &[]);
+        let env = wad_env(WAD, &full, header_len);
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        let b_at = header_len + 4;
+        assert_eq!(
+            env.fetched(),
+            [
+                LIST_URL.to_owned(),
+                format!("{PREFIX}/Data/m.wad.hdr.gz"),
+                format!("{WAD_URL} bytes={b_at}-{}", b_at + 3),
+            ]
+        );
+        assert_eq!(fs::read(&dest).unwrap(), full);
+        assert!(!wad_utd(&dest).exists());
+        let entry = &env.entries()[0];
+        let rec = record(dir.path(), entry).unwrap();
+        assert_eq!((rec.crc, rec.size), (entry.crc, entry.size));
+        assert!(statuses.contains(&PatchStatus::Downloading {
+            done: full.len() as u64,
+            total: full.len() as u64
+        }));
+        assert_terminal(&statuses, PatchStatus::Updated);
+    }
+
+    /// 中斷後重試只抓還沒驗過的那段，已下載的元素沿用暫存。
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_wad_download_resumes_from_verified_elements() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let new_elements: [(&str, &[u8]); 3] = [("a", b"aaaa"), ("b", b"BBBB"), ("c", b"cccc")];
+        let (full, header_len) = wad(&new_elements, &[]);
+        let env = wad_env(WAD, &full, header_len);
+        let c_at = header_len + 8;
+        let c_range = format!("{WAD_URL} bytes={c_at}-{}", c_at + 3);
+        env.fail(
+            &c_range,
+            &[PatchFailure::Download("connection reset".into())],
+        );
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        let a_range = format!("{WAD_URL} bytes={header_len}-{}", header_len + 3);
+        assert_eq!(
+            (env.fetch_count(&a_range), env.fetch_count(&c_range)),
+            (1, 2)
+        );
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+    }
+
+    /// 大元素跨好幾段：中斷後重試只補抓沒寫完的那段，進度不倒退。
+    #[tokio::test(start_paused = true)]
+    async fn a_large_element_resumes_from_its_written_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let big = vec![7u8; (RANGE_CHUNK + 1024) as usize];
+        let (full, header_len) = wad(&[("big", &big)], &[]);
+        let env = wad_env(WAD, &full, header_len);
+        let second = header_len as u64 + RANGE_CHUNK;
+        let first = format!("{WAD_URL} bytes={header_len}-{}", second - 1);
+        let second = format!("{WAD_URL} bytes={second}-{}", full.len() - 1);
+        env.fail(
+            &second,
+            &[PatchFailure::Download("connection reset".into())],
+        );
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!((env.fetch_count(&first), env.fetch_count(&second)), (1, 2));
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+        let total = full.len() as u64;
+        let mut best = 0;
+        for s in &statuses {
+            if let PatchStatus::Downloading { done, .. } = s {
+                assert!(*done <= total, "{statuses:?}");
+                best = best.max(*done);
+            }
+        }
+        assert_eq!(best, total);
+    }
+
+    /// 沒有舊檔就全部用 Range 抓。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_wad_is_fetched_element_by_element() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        let env = wad_env(WAD, &full, header_len);
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        let range = format!("{WAD_URL} bytes={header_len}-{}", full.len() - 1);
+        assert_eq!(env.fetch_count(&range), 1);
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+    }
+
+    /// 伺服器不理 Range：改成整檔下載，整檔 CRC 對就換上。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wad_falls_back_to_a_whole_download_when_ranges_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"bbbb")], &[]);
+        let mut env = wad_env(WAD, &full, header_len);
+        env.ranges_ignored = true;
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetch_count(WAD_URL), 1);
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+        assert!(
+            statuses
+                .iter()
+                .all(|s| !matches!(s, PatchStatus::Downloading { done, total } if done > total)),
+            "{statuses:?}"
+        );
+    }
+
+    /// 元素都對、整檔 CRC 卻不吻合清單：不換上，重試用完就失敗。
+    #[tokio::test(start_paused = true)]
+    async fn a_wad_that_fails_the_whole_file_crc_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"aaaa")], &[]);
+        let mut env = FakeEnv::new(&[("Base", "Data/m.wad", &full)]);
+        let mut list = 1u32.to_le_bytes().to_vec();
+        list.extend(schema("Base", &PKG_FIELDS));
+        let header = (header_len as u32, ki_crc(&full[..header_len]));
+        let size = full.len() as u32;
+        list.extend(header_row("Data/m.wad", WAD, size, 0x1234, header));
+        env.set_list(list);
+        env.bodies.insert(
+            format!("{PREFIX}/Data/m.wad.hdr.gz"),
+            gzip(&full[..header_len]),
+        );
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(matches!(result, Err(PatchFailure::Download(m)) if m.contains("CRC mismatch")));
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), old);
+        assert!(!fetch::decoded_path(&dir.path().join("Data/m.wad")).exists());
+    }
+
+    /// 每次失敗前都有收到更多資料：重試次數重新計算，不會因為斷線次數多而放棄。
+    #[tokio::test(start_paused = true)]
+    async fn retries_restart_counting_while_downloads_make_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let mut env = FakeEnv::new(&[("Base", "Bin/a.dll", b"new!")]);
+        env.grow_on_failure = true;
+        let a = format!("{PREFIX}/Bin/a.dll");
+        let reset = PatchFailure::Download("connection reset".into());
+        env.fail(&a, &vec![reset; RETRY_DELAYS.len() * 2]);
+        put(dir.path(), "Bin/a.dll", b"old");
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetch_count(&a), RETRY_DELAYS.len() * 2 + 1);
+    }
+
+    #[test]
+    fn wad_resume_skips_written_ranges() {
+        let resume = WadResume {
+            written: vec![(20, 5), (10, 5)],
+            whole: false,
+        };
+        assert_eq!(resume.uncovered(0, 30), [(0, 10), (15, 5), (25, 5)]);
+        assert_eq!(resume.uncovered(11, 3), []);
+        assert_eq!(resume.uncovered(8, 20), [(8, 2), (15, 5), (25, 3)]);
+        assert_eq!(resume.uncovered(14, 8), [(15, 5)]);
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("w");
+        assert_eq!(resume.kept(&work), 0);
+        fs::write(&work, b"x").unwrap();
+        assert_eq!(resume.kept(&work), 10);
+    }
+
+    /// 伺服器給的元素內容不對：重試用完就失敗，原檔與紀錄不動。
+    #[tokio::test(start_paused = true)]
+    async fn a_corrupt_wad_element_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"aaaa")], &[]);
+        let mut env = wad_env(WAD, &full, header_len);
+        let mut bad = full.clone();
+        bad[header_len] ^= 1;
+        env.bodies.insert(WAD_URL.into(), bad);
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(
+            matches!(result, Err(PatchFailure::Download(_))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), old);
+        assert!(record(dir.path(), &env.entries()[0]).is_none());
+        assert!(!fetch::decoded_path(&dir.path().join("Data/m.wad")).exists());
+    }
+
+    /// 包住真的下載，讓第 `fail_at` 個 Range 請求失敗一次，並數 Range 請求次數。
+    struct FlakyEnv {
+        inner: SystemPatchEnv,
+        fail_at: usize,
+        ranges: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PatchEnv for FlakyEnv {
+        async fn list_location(&self, install: &Install) -> Result<ListLocation, PatchFailure> {
+            self.inner.list_location(install).await
+        }
+
+        async fn fetch(
+            &self,
+            url: &str,
+            temp: &Path,
+            done: &AtomicU64,
+            limit: Option<u64>,
+        ) -> Result<(), PatchFailure> {
+            self.inner.fetch(url, temp, done, limit).await
+        }
+
+        async fn fetch_range(
+            &self,
+            url: &str,
+            start: u64,
+            len: u64,
+            done: &AtomicU64,
+        ) -> Result<Option<Vec<u8>>, PatchFailure> {
+            if self.ranges.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+                return Err(PatchFailure::Download("simulated drop".into()));
+            }
+            self.inner.fetch_range(url, start, len, done).await
+        }
+
+        async fn install_busy(&self, _root: &Path) -> bool {
+            false
+        }
+
+        fn free_space(&self, dir: &Path) -> Result<u64, PatchFailure> {
+            self.inner.free_space(dir)
+        }
+    }
+
+    /// 對官方伺服器實測一般 wad：複製本機的 `W101_WAD_SRC` 到暫存、清掉幾個元素，只補抓那幾段，中途斷一次也接得上；`W101_ROOT` 是官網版安裝。
+    #[tokio::test]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_wad_downloads_only_cleared_elements() {
+        let root = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let src = std::env::var("W101_WAD_SRC").expect("W101_WAD_SRC");
+        let env = FlakyEnv {
+            inner: SystemPatchEnv::new(),
+            fail_at: 2,
+            ranges: Default::default(),
+        };
+        let install = Install {
+            source: InstallSource::Official,
+            root: root.clone(),
+        };
+        let loc = env.list_location(&install).await.unwrap();
+        let list = fs::read(list_copy(&root)).unwrap();
+        assert_eq!(ki_crc(&list), loc.crc, "local list is not current");
+        let entries = parse_file_list(&list).unwrap();
+        let entry = entries.iter().find(|e| e.src == src).unwrap().clone();
+        assert!(entry.by_elements());
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("x.wad");
+        let mut bytes = fs::read(root.join(entry.local_path())).unwrap();
+        let header = u64::from(entry.header_size);
+        // 清掉三段：檔頭後、中間、檔尾各 1 MB
+        let size = bytes.len() as u64;
+        for at in [header, size / 2, size - (1 << 20)] {
+            bytes[at as usize..(at + (1 << 20)) as usize].fill(0);
+        }
+        fs::write(&dest, &bytes).unwrap();
+        drop(bytes);
+
+        let url = file_url(&loc, &entry);
+        let done = AtomicU64::new(0);
+        let mut resume = WadResume::default();
+        let first = fetch_wad(&env, &url, &entry, &dest, &done, &mut resume).await;
+        println!("first attempt: {first:?}");
+        assert!(first.is_err());
+        let after_first = env.ranges.load(Ordering::SeqCst);
+        fetch_wad(&env, &url, &entry, &dest, &done, &mut resume)
+            .await
+            .unwrap();
+        let total = env.ranges.load(Ordering::SeqCst);
+        println!("ranges: first attempt={after_first} total={total}");
+        let stamp = install_file(&entry, &fetch::temp_path(&dest), &dest).unwrap();
+        assert_eq!(stamp.0, u64::from(entry.size));
+        assert_eq!(file_crc(&dest, u64::MAX).unwrap(), entry.crc);
+    }
+
+    /// 對官方伺服器實測整個流程：把 `W101_ROOT` 官網版的 Base 套件複製到暫存，清掉 Root.wad 幾段、改壞一個檔、刪一個 gzip 檔，
+    /// 檢查應只補這幾個且全部吻合清單；再檢查一次應是最新。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_install_updates_end_to_end() {
+        let src = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "PatchInfo/LatestFileList.bin",
+            "PatchClient/BankA/PatchConfig.xml",
+        ] {
+            put(root, rel, &fs::read(src.join(rel)).unwrap());
+        }
+        put(root, "LocalPackagesList.txt", b"");
+        let entries = parse_file_list(&fs::read(list_copy(root)).unwrap()).unwrap();
+        let base: Vec<&FileEntry> = entries.iter().filter(|e| e.package == "Base").collect();
+        for e in &base {
+            let dest = root.join(e.local_path());
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(src.join(e.local_path()), &dest).unwrap();
+        }
+        let wad = base.iter().find(|e| e.by_elements()).unwrap();
+        let mut bytes = fs::read(root.join(wad.local_path())).unwrap();
+        let (header, size) = (wad.header_size as usize, bytes.len());
+        for at in [header, size / 2, size - (512 << 10)] {
+            bytes[at..at + (512 << 10)].fill(0);
+        }
+        fs::write(root.join(wad.local_path()), bytes).unwrap();
+        let plain = base
+            .iter()
+            .filter(|e| e.file_type == 1 && e.size > 10_000)
+            .min_by_key(|e| e.size)
+            .unwrap();
+        let mut bytes = fs::read(root.join(plain.local_path())).unwrap();
+        bytes[100] ^= 0xff;
+        fs::write(root.join(plain.local_path()), bytes).unwrap();
+        let gz = base
+            .iter()
+            .filter(|e| e.file_type == 4 && e.size < 5 << 20)
+            .max_by_key(|e| e.size)
+            .unwrap();
+        fs::remove_file(root.join(gz.local_path())).unwrap();
+        println!(
+            "changed: {} (3 x 512 KiB), {}, removed {}",
+            wad.src, plain.src, gz.src
+        );
+
+        let inst = Install {
+            source: InstallSource::Official,
+            root: root.to_path_buf(),
+        };
+        let env = SystemPatchEnv::new();
+        let outcome = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(outcome.downloaded);
+        for e in &base {
+            assert_eq!(
+                file_crc(&root.join(e.local_path()), u64::MAX).unwrap(),
+                e.crc,
+                "{}",
+                e.src
+            );
+        }
+        assert!(!fetch::decoded_path(&root.join(wad.local_path())).exists());
+        let again = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(!again.downloaded);
+        println!("first: {outcome:?}, second: {again:?}");
+    }
+
+    /// 對官方伺服器實測動態 wad：複製 `W101_ROOT` 的 `W101_WAD_PACKAGE` 套件到暫存並改壞檔頭，檢查應只下載檔頭重建，有效元素與 `.utd` 跟原本一樣。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_dynamic_wad_rebuilds_end_to_end() {
+        let src = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let package = std::env::var("W101_WAD_PACKAGE").expect("W101_WAD_PACKAGE");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "PatchInfo/LatestFileList.bin",
+            "PatchClient/BankA/PatchConfig.xml",
+        ] {
+            put(root, rel, &fs::read(src.join(rel)).unwrap());
+        }
+        put(root, "LocalPackagesList.txt", package.as_bytes());
+        let entries = parse_file_list(&fs::read(list_copy(root)).unwrap()).unwrap();
+        for e in entries
+            .iter()
+            .filter(|e| e.package == "Base" || e.package == package)
+        {
+            let dest = root.join(e.local_path());
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(src.join(e.local_path()), &dest).unwrap();
+        }
+        let wad = entries
+            .iter()
+            .find(|e| e.package == package && e.file_type == DYNAMIC_WAD)
+            .unwrap();
+        let path = root.join(wad.local_path());
+        fs::copy(wad_utd(&src.join(wad.local_path())), wad_utd(&path)).unwrap();
+        let original_utd = fs::read(wad_utd(&path)).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[wad.header_size as usize - 1] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+
+        let inst = Install {
+            source: InstallSource::Official,
+            root: root.to_path_buf(),
+        };
+        let env = SystemPatchEnv::new();
+        let outcome = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(outcome.downloaded);
+        let (want, len) = wad.expected_crc().unwrap();
+        assert_eq!(file_crc(&path, len).unwrap(), want);
+        let mut got: Vec<_> = fs::read(wad_utd(&path))
+            .unwrap()
+            .chunks(16)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut was: Vec<_> = original_utd.chunks(16).map(<[u8]>::to_vec).collect();
+        got.sort();
+        was.sort();
+        println!("utd records: before={} after={}", was.len(), got.len());
+        assert_eq!(got, was);
+        let again = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(!again.downloaded);
+    }
+
+    /// 對官方伺服器實測一般檔案續傳：先用 Range 抓前段當暫存，續傳補完後要吻合清單；前段換成假資料則驗證不過（證明真的是接在後面）。
+    #[tokio::test]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_plain_download_resumes() {
+        let root = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let env = SystemPatchEnv::new();
+        let install = Install {
+            source: InstallSource::Official,
+            root: root.clone(),
+        };
+        let loc = env.list_location(&install).await.unwrap();
+        let list = fs::read(list_copy(&root)).unwrap();
+        assert_eq!(ki_crc(&list), loc.crc, "local list is not current");
+        let entries = parse_file_list(&list).unwrap();
+        let entry = entries
+            .iter()
+            .filter(|e| e.package == "Base" && e.file_type == 4 && e.size < 5 << 20)
+            .max_by_key(|e| e.size)
+            .unwrap();
+        let url = file_url(&loc, entry);
+        let head = env
+            .fetch_range(&url, 0, 100_000, &AtomicU64::new(0))
+            .await
+            .unwrap()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (prefix, should_pass) in [(head.clone(), true), (vec![0u8; head.len()], false)] {
+            let dest = dir.path().join("f");
+            let temp = fetch::temp_path(&dest);
+            fs::write(&temp, &prefix).unwrap();
+            let done = AtomicU64::new(0);
+            env.fetch(&url, &temp, &done, None).await.unwrap();
+            let size = fs::metadata(&temp).unwrap().len();
+            let result = install_file(entry, &temp, &dest);
+            println!(
+                "{}: downloaded file {size} bytes, done={}, install={result:?}",
+                entry.src,
+                done.load(Ordering::Relaxed)
+            );
+            assert_eq!(result.is_ok(), should_pass);
+        }
     }
 
     /// 對真實安裝核對動態 wad 的檔頭規則；用 `W101_ROOT` 指定遊戲資料夾，不進 CI。
@@ -1129,7 +1833,7 @@ mod tests {
         let reset = PatchFailure::Download("connection reset".into());
         env.fail(
             &format!("{PREFIX}/Bin/b.dll"),
-            &[reset.clone(), reset.clone(), reset],
+            &vec![reset; RETRY_DELAYS.len() + 1],
         );
         put(dir.path(), "Bin/a.dll", b"old a");
         put(dir.path(), "Bin/b.dll", b"old b");
@@ -1152,7 +1856,10 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("Bin/b.dll")).unwrap(), b"old b");
         assert_eq!(record(dir.path(), &entries[1]), Some(old_b));
         assert!(!dir.path().join("Bin/b.dll.w101tmp").exists());
-        assert_eq!(env.fetch_count(&format!("{PREFIX}/Bin/b.dll")), 3);
+        assert_eq!(
+            env.fetch_count(&format!("{PREFIX}/Bin/b.dll")),
+            RETRY_DELAYS.len() + 1
+        );
         assert_no_list_copy(dir.path());
         assert_terminal(&statuses, PatchStatus::Failed(err));
     }
@@ -1178,10 +1885,10 @@ mod tests {
         assert!(result.unwrap().downloaded);
         assert_eq!(fs::read(dir.path().join("Bin/a.dll")).unwrap(), b"new!");
         assert_eq!((env.fetch_count(LIST_URL), env.fetch_count(&a)), (2, 3));
-        assert!(started.elapsed() >= Duration::from_secs(1 + 1 + 3));
+        assert!(started.elapsed() >= Duration::from_secs(1 + 1 + 2));
         assert!(
-            !env.saw_temp.load(Ordering::SeqCst),
-            "temps are cleared before a retry"
+            env.saw_temp.load(Ordering::SeqCst),
+            "temps are kept for resuming"
         );
         assert!(!dir.path().join("Bin/a.dll.w101tmp").exists());
         assert!(

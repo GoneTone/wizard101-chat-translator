@@ -139,3 +139,142 @@ async fn probe_dynamic_wad_header() {
         "header differs from the local wad"
     );
 }
+
+/// 整檔下載一個大檔，中斷就用 Range 從已收到的位置續傳，記下每次中斷的位置與耗時；`W101_ROOT` 提供清單，`W101_WAD_SRC` 指定檔名，`W101_PROBE_DIR` 放下載結果。
+#[tokio::test]
+#[ignore = "downloads a large file from the official patch server; run only with the user's consent"]
+async fn probe_large_download_resume() {
+    use futures_util::StreamExt;
+    use std::io::Write;
+    use std::time::Instant;
+
+    let root = std::path::PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+    let src = std::env::var("W101_WAD_SRC").expect("W101_WAD_SRC");
+    let out = std::path::PathBuf::from(std::env::var("W101_PROBE_DIR").expect("W101_PROBE_DIR"));
+    let loc = list_location(HOST, PORT).await.expect("list location");
+    let list = std::fs::read(root.join("PatchInfo/LatestFileList.bin")).expect("local list");
+    assert_eq!(ki_crc(&list), loc.crc, "local list is not current");
+    let entries = parse_file_list(&list).expect("parse list");
+    let entry = entries.iter().find(|e| e.src == src).expect("entry");
+    let url = format!("{}/{}{}", loc.prefix, entry.src, loc.suffix);
+    let client = download_client(&url);
+    let path = out.join("probe.bin");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let size = u64::from(entry.size);
+    let mut have = 0u64;
+    let started = Instant::now();
+    for attempt in 1..=20 {
+        let begun = Instant::now();
+        let mut req = client.get(&url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                println!(
+                    "attempt {attempt}: send failed after {:?}: {e:?}",
+                    begun.elapsed()
+                );
+                continue;
+            }
+        };
+        println!(
+            "attempt {attempt}: status={} content-length={:?} content-range={:?} accept-ranges={:?} from={have}",
+            resp.status(),
+            resp.content_length(),
+            resp.headers().get("content-range"),
+            resp.headers().get("accept-ranges")
+        );
+        let start_have = have;
+        let mut stream = resp.bytes_stream();
+        let mut error = None;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(b) => {
+                    file.write_all(&b).unwrap();
+                    have += b.len() as u64;
+                }
+                Err(e) => {
+                    error = Some(format!("{e:?}"));
+                    break;
+                }
+            }
+        }
+        let secs = begun.elapsed().as_secs_f64();
+        println!(
+            "attempt {attempt}: received={} total={have}/{size} elapsed={secs:.1}s rate={:.1}MB/s error={error:?}",
+            have - start_have,
+            (have - start_have) as f64 / secs / 1e6
+        );
+        if error.is_none() && have >= size {
+            break;
+        }
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let crc = ki_crc(&std::fs::read(&path).unwrap());
+    println!(
+        "done: bytes={have} expected={size} crc_ok={} total_elapsed={:.1}s",
+        crc == entry.crc,
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(crc, entry.crc);
+}
+
+/// 對一個檔送幾個 Range 請求，印狀態、標頭、收到的位元組與錯誤；`W101_RANGES` 以逗號分隔，如 `0-1048575,121634816-`，`-` 開頭代表不帶 Range。
+#[tokio::test]
+#[ignore = "contacts the official patch server; run only with the user's consent"]
+async fn probe_ranges() {
+    use futures_util::StreamExt;
+    use std::time::Instant;
+
+    let root = std::path::PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+    let src = std::env::var("W101_WAD_SRC").expect("W101_WAD_SRC");
+    let ranges = std::env::var("W101_RANGES").expect("W101_RANGES");
+    let loc = list_location(HOST, PORT).await.expect("list location");
+    let list = std::fs::read(root.join("PatchInfo/LatestFileList.bin")).expect("local list");
+    assert_eq!(ki_crc(&list), loc.crc, "local list is not current");
+    let entries = parse_file_list(&list).expect("parse list");
+    let entry = entries.iter().find(|e| e.src == src).expect("entry");
+    let url = format!("{}/{}{}", loc.prefix, entry.src, loc.suffix);
+    let client = download_client(&url);
+    for range in ranges.split(',') {
+        let begun = Instant::now();
+        let mut req = client.get(&url);
+        if range != "-" {
+            req = req.header("Range", format!("bytes={range}"));
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                println!(
+                    "range {range}: send failed after {:?}: {e:?}",
+                    begun.elapsed()
+                );
+                continue;
+            }
+        };
+        let head = format!(
+            "status={} content-length={:?} content-range={:?}",
+            resp.status(),
+            resp.content_length(),
+            resp.headers().get("content-range")
+        );
+        let mut stream = resp.bytes_stream();
+        let (mut got, mut error) = (0u64, None);
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(b) => got += b.len() as u64,
+                Err(e) => {
+                    error = Some(format!("{e:?}"));
+                    break;
+                }
+            }
+        }
+        println!(
+            "range {range}: {head} received={got} elapsed={:.1}s error={error:?}",
+            begun.elapsed().as_secs_f64()
+        );
+    }
+}
