@@ -151,6 +151,14 @@ Set up as many translation services as you like — OpenAI, Claude, Gemini, your
 
 ![The services page of the settings window, listing several translation services](docs/images/6.png)
 
+Save each account once — adding one signs in to verify it and detects whether it is an official or a Steam account, and accounts already in a game are marked:
+
+![The game accounts page of the settings window, listing several official and Steam accounts](docs/images/7.png)
+
+Tick the accounts you want and launch them together — the game is checked for updates first, each account shows whether it is signing in, has launched or why it failed, and accounts already in a game are skipped:
+
+![The account launch window, with some accounts launched and others signing in](docs/images/8.png)
+
 ## Known Limitations
 
 - The game's chat whitelist: English words that are not on the whitelist may be filtered by the game itself, which no translation software can get around.
