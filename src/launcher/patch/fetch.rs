@@ -1,6 +1,6 @@
 //! 下載單一遊戲檔到暫存，CRC 驗證後換上正式位置。
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,19 +11,20 @@ use futures_util::StreamExt;
 use super::PatchFailure;
 use super::cache::file_stamp;
 use super::crc::ki_crc_reader;
-use super::list::{DYNAMIC_WAD, FileEntry};
+use super::list::{DYNAMIC_WAD, FileEntry, WAD};
 use super::url::is_gzip;
 use super::wad;
 use crate::logs::log;
-use crate::net::error_chain;
+use crate::net::{content_range, error_chain};
+pub(crate) use crate::util::with_suffix;
 
 /// 下載暫存檔路徑：`<dest>.w101tmp`。
 pub fn temp_path(dest: &Path) -> PathBuf {
     with_suffix(dest, ".w101tmp")
 }
 
-/// gzip 檔解壓暫存路徑：`<dest>.w101tmp2`。
-fn decoded_path(dest: &Path) -> PathBuf {
+/// gzip 檔解壓、wad 重組用的暫存路徑：`<dest>.w101tmp2`。
+pub fn decoded_path(dest: &Path) -> PathBuf {
     with_suffix(dest, ".w101tmp2")
 }
 
@@ -42,17 +43,13 @@ pub fn remove_temps(dest: &Path) {
     }
 }
 
-pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    s.into()
-}
-
 pub(crate) fn io_failure(e: io::Error) -> PatchFailure {
     PatchFailure::Io(e.to_string())
 }
 
-/// 串流下載 `url` 到 `temp`（覆寫舊檔），每塊累加 `done`；收到超過 `limit` 位元組就中止。
+/// 串流下載 `url` 到 `temp`，每塊累加 `done`：`temp` 已有內容就用 Range 從結尾續傳（伺服器回 200 就從頭寫）。
+///
+/// 總長超過 `limit` 會刪掉暫存並中止；連線中斷則保留暫存，重試時接著下載。
 pub async fn fetch_to(
     http: &reqwest::Client,
     url: &str,
@@ -60,35 +57,71 @@ pub async fn fetch_to(
     done: &AtomicU64,
     limit: Option<u64>,
 ) -> Result<(), PatchFailure> {
-    let response = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| PatchFailure::Download(error_chain(e)))?;
+    let have = fs::metadata(temp).map_or(0, |m| m.len());
+    let mut request = http.get(url);
+    if have > 0 {
+        request = request.header("Range", format!("bytes={have}-"));
+    }
+    let response = request.send().await.map_err(|e| {
+        let e = error_chain(e);
+        log(format!(
+            "[patch] download failed: url={url} from={have} error={e}"
+        ));
+        PatchFailure::Download(e)
+    })?;
     let status = response.status();
-    if !status.is_success() {
-        log(format!("[patch] download HTTP {status} url={url}"));
-        return Err(PatchFailure::Download(format!("HTTP {status}")));
-    }
-    let result = write_stream(response, url, temp, done, limit).await;
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    let from = match status {
+        reqwest::StatusCode::OK => 0,
+        reqwest::StatusCode::PARTIAL_CONTENT
+            if have > 0 && content_range(&response).map(|r| r.0) == Some(have) =>
+        {
+            have
+        }
+        // 上次其實已收完：交給 CRC 驗證，不對就整個重下
+        reqwest::StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
+            log(format!(
+                "[patch] download already complete: url={url} bytes={have}"
+            ));
+            done.fetch_add(have, Ordering::Relaxed);
+            return Ok(());
+        }
+        _ => {
+            log(format!(
+                "[patch] download HTTP {status} url={url} from={have} content_range={:?}",
+                response.headers().get(reqwest::header::CONTENT_RANGE)
+            ));
+            let _ = fs::remove_file(temp);
+            return Err(PatchFailure::Download(format!("HTTP {status}")));
+        }
+    };
+    write_stream(response, url, temp, from, done, limit).await
 }
 
 async fn write_stream(
     response: reqwest::Response,
     url: &str,
     temp: &Path,
+    from: u64,
     done: &AtomicU64,
     limit: Option<u64>,
 ) -> Result<(), PatchFailure> {
-    let mut file = File::create(temp).map_err(io_failure)?;
+    let mut file = if from == 0 {
+        File::create(temp)
+    } else {
+        OpenOptions::new().append(true).open(temp)
+    }
+    .map_err(io_failure)?;
+    done.fetch_add(from, Ordering::Relaxed);
     let mut stream = response.bytes_stream();
-    let mut received = 0u64;
+    let mut received = from;
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| PatchFailure::Download(error_chain(e)))?;
+        let bytes = chunk.map_err(|e| {
+            let e = error_chain(e);
+            log(format!(
+                "[patch] download interrupted: url={url} from={from} received={received} error={e}"
+            ));
+            PatchFailure::Download(e)
+        })?;
         received += bytes.len() as u64;
         if let Some(limit) = limit
             && received > limit
@@ -96,6 +129,8 @@ async fn write_stream(
             log(format!(
                 "[patch] download larger than expected: url={url} limit={limit} received={received}"
             ));
+            drop(file);
+            let _ = fs::remove_file(temp);
             return Err(PatchFailure::Download(format!(
                 "response larger than the expected {limit} bytes"
             )));
@@ -105,6 +140,53 @@ async fn write_stream(
         done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
     }
     file.sync_all().map_err(io_failure)
+}
+
+/// 用 Range 下載 `url` 從 `start` 起的 `len` 位元組；伺服器要回 206、範圍相符，且剛好收到 `len` 位元組。
+pub async fn fetch_range(
+    http: &reqwest::Client,
+    url: &str,
+    start: u64,
+    len: u64,
+    done: &AtomicU64,
+) -> Result<Vec<u8>, PatchFailure> {
+    let end = start + len - 1;
+    let fail = |what: String| {
+        log(format!(
+            "[patch] range download failed: url={url} range={start}-{end} {what}"
+        ));
+        PatchFailure::Download(what)
+    };
+    let response = http
+        .get(url)
+        .header("Range", format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .map_err(|e| fail(error_chain(e)))?;
+    let status = response.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT
+        || content_range(&response) != Some((start, end))
+    {
+        return Err(fail(format!(
+            "HTTP {status} content_range={:?}",
+            response.headers().get(reqwest::header::CONTENT_RANGE)
+        )));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes =
+            chunk.map_err(|e| fail(format!("{} after {} bytes", error_chain(e), out.len())))?;
+        if (out.len() + bytes.len()) as u64 > len {
+            return Err(fail("server sent more than requested".into()));
+        }
+        out.extend_from_slice(&bytes);
+        done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    }
+    if out.len() as u64 != len {
+        return Err(fail(format!("received {} of {len} bytes", out.len())));
+    }
+    Ok(out)
 }
 
 /// 驗證下載內容的 CRC 與大小後換上 `dest`，回新檔的 `file_stamp`；失敗時 `dest` 不動。
@@ -120,6 +202,16 @@ pub fn install_file(
         let _ = fs::remove_file(temp);
         return result;
     }
+    if entry.by_elements() {
+        // 元素都驗過，整檔再驗一次才換上；不對就整個丟掉，重試時從頭組
+        let outcome = verify_and_swap(entry, &decoded, dest);
+        let _ = fs::remove_file(&decoded);
+        let _ = fs::remove_file(temp);
+        outcome?;
+        let _ = fs::remove_file(wad::utd_path(dest));
+        return file_stamp(dest)
+            .ok_or_else(|| PatchFailure::Io(format!("cannot stat {}", dest.display())));
+    }
     let outcome = if is_gzip(entry) {
         gunzip(temp, &decoded, u64::from(entry.size))
             .map_err(|e| PatchFailure::Download(format!("gunzip failed: {e}")))
@@ -130,7 +222,7 @@ pub fn install_file(
     let _ = fs::remove_file(&decoded);
     let _ = fs::remove_file(temp);
     outcome?;
-    if entry.file_type == 3 {
+    if entry.file_type == WAD {
         let _ = fs::remove_file(wad::utd_path(dest));
     }
     file_stamp(dest).ok_or_else(|| PatchFailure::Io(format!("cannot stat {}", dest.display())))
@@ -284,7 +376,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_to_removes_partial_temp_on_disconnect() {
+    async fn fetch_to_keeps_partial_temp_on_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -303,7 +395,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PatchFailure::Download(_)));
-        assert!(!temp.exists());
+        assert_eq!(fs::read(&temp).unwrap(), b"short");
     }
 
     async fn serve_once(status: &'static str, body: Vec<u8>) -> String {
@@ -366,5 +458,118 @@ pub(crate) mod tests {
             "{err:?}"
         );
         assert!(!temp.exists());
+    }
+
+    /// 只接一個連線：把請求的 Range 標頭（沒有就是空字串）交給 `respond`，送回它組的回應。
+    async fn serve_range(respond: impl FnOnce(&str) -> Vec<u8> + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let range = request
+                .lines()
+                .find_map(|l| l.strip_prefix("range: bytes="))
+                .unwrap_or("")
+                .to_owned();
+            s.write_all(&respond(&range)).await.unwrap();
+        });
+        format!("http://127.0.0.1:{port}/f")
+    }
+
+    fn partial(start: u64, end: u64, total: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[tokio::test]
+    async fn fetch_to_resumes_from_the_partial_temp() {
+        let url = serve_range(|range| {
+            assert_eq!(range, "5-");
+            partial(5, 9, 10, b"56789")
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("f.w101tmp");
+        fs::write(&temp, b"01234").unwrap();
+        let done = AtomicU64::new(0);
+        let http = crate::net::download_client(&url);
+        fetch_to(&http, &url, &temp, &done, Some(10)).await.unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), b"0123456789");
+        assert_eq!(done.load(Ordering::Relaxed), 10);
+    }
+
+    /// 伺服器回的範圍不是要的起點：丟掉暫存，重試時從頭來。
+    #[tokio::test]
+    async fn fetch_to_drops_the_temp_on_a_mismatched_range() {
+        let url = serve_range(|_| partial(0, 9, 10, b"0123456789")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("f.w101tmp");
+        fs::write(&temp, b"01234").unwrap();
+        let http = crate::net::download_client(&url);
+        let err = fetch_to(&http, &url, &temp, &AtomicU64::new(0), Some(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PatchFailure::Download(_)), "{err:?}");
+        assert!(!temp.exists());
+    }
+
+    /// 上次其實已收完（416）：保留暫存交給 CRC 驗證。
+    #[tokio::test]
+    async fn fetch_to_keeps_a_complete_temp_on_416() {
+        let url = serve_range(|_| {
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("f.w101tmp");
+        fs::write(&temp, b"0123456789").unwrap();
+        let done = AtomicU64::new(0);
+        let http = crate::net::download_client(&url);
+        fetch_to(&http, &url, &temp, &done, Some(10)).await.unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), b"0123456789");
+        assert_eq!(done.load(Ordering::Relaxed), 10);
+    }
+
+    #[tokio::test]
+    async fn fetch_range_returns_exactly_the_requested_bytes() {
+        let url = serve_range(|range| {
+            assert_eq!(range, "3-6");
+            partial(3, 6, 10, b"3456")
+        })
+        .await;
+        let done = AtomicU64::new(0);
+        let http = crate::net::download_client(&url);
+        let bytes = fetch_range(&http, &url, 3, 4, &done).await.unwrap();
+        assert_eq!(bytes, b"3456");
+        assert_eq!(done.load(Ordering::Relaxed), 4);
+    }
+
+    /// 伺服器不理 Range 回整檔（200）、或回的範圍不對、或少給：一律失敗，不寫錯位置。
+    #[tokio::test]
+    async fn fetch_range_rejects_anything_but_the_exact_range() {
+        let responses: [Vec<u8>; 3] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                .to_vec(),
+            partial(2, 5, 10, b"2345"),
+            partial(3, 6, 10, b"34"),
+        ];
+        for response in responses {
+            let url = serve_range(move |_| response).await;
+            let http = crate::net::download_client(&url);
+            let result = fetch_range(&http, &url, 3, 4, &AtomicU64::new(0)).await;
+            assert!(
+                matches!(result, Err(PatchFailure::Download(_))),
+                "{result:?}"
+            );
+        }
     }
 }

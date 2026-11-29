@@ -21,10 +21,15 @@ pub fn file_url(loc: &ListLocation, entry: &FileEntry) -> String {
         loc.suffix
     );
     if entry.file_type == DYNAMIC_WAD {
-        url.replace(".wad", ".wad.hdr.gz")
+        header_url(&url)
     } else {
         url
     }
+}
+
+/// wad 檔頭（gzip）的網址：`.wad` 換成 `.wad.hdr.gz`。
+pub fn header_url(wad_url: &str) -> String {
+    wad_url.replace(".wad", ".wad.hdr.gz")
 }
 
 #[cfg(test)]

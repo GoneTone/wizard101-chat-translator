@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use crate::logs::log;
-use crate::net::error_chain;
+use crate::net::{content_range, error_chain};
 use crate::util::hex;
 
 /// 下載完成後磁碟上至少要剩的空間。
@@ -181,7 +181,7 @@ async fn fetch(
     let mut response = send(http, url, existing, cancel).await?;
     let mut start = existing;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-        && content_range_start(&response) != Some(existing)
+        && content_range(&response).map(|r| r.0) != Some(existing)
     {
         log(format!(
             "[local] unexpected Content-Range {:?} for resume_from={existing}; restarting from zero",
@@ -259,21 +259,6 @@ async fn send(
         r = request.send() => r.map_err(|e| DownloadError::Http(error_chain(e))),
         () = cancel.cancelled() => Err(DownloadError::Cancelled),
     }
-}
-
-/// `Content-Range: bytes START-END/TOTAL` 的 START。
-fn content_range_start(response: &reqwest::Response) -> Option<u64> {
-    let value = response
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)?
-        .to_str()
-        .ok()?;
-    value
-        .strip_prefix("bytes ")?
-        .split('-')
-        .next()?
-        .parse()
-        .ok()
 }
 
 pub(crate) fn part_path(dest: &Path) -> PathBuf {

@@ -70,6 +70,21 @@ pub fn error_chain(error: reqwest::Error) -> String {
     pystr::one_line(&parts.join(": "))
 }
 
+/// `Content-Range: bytes START-END/TOTAL` 的（START, END）。
+pub fn content_range(response: &reqwest::Response) -> Option<(u64, u64)> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (start, end) = value
+        .strip_prefix("bytes ")?
+        .split('/')
+        .next()?
+        .split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

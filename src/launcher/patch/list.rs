@@ -21,6 +21,8 @@ pub struct FileEntry {
     pub compressed_header_size: u32,
 }
 
+/// 一般 wad：整檔完整，更新時只下載變動的元素。
+pub const WAD: u32 = 3;
 /// 動態 wad：本機只有檔頭與遊戲抓過的元素，其餘補零，整檔 CRC 不會吻合清單。
 pub const DYNAMIC_WAD: u32 = 5;
 
@@ -32,6 +34,11 @@ impl FileEntry {
         } else {
             &self.tar
         }
+    }
+
+    /// 一般 wad 且清單有檔頭資料：依檔頭逐元素更新，不整檔下載。
+    pub fn by_elements(&self) -> bool {
+        self.file_type == WAD && self.size != 0 && self.header_size != 0 && self.header_crc != 0
     }
 
     /// 下載的位元組數：動態 wad 只下載壓縮過的檔頭（缺資料時以未壓縮大小估）。
@@ -377,12 +384,18 @@ pub(crate) mod tests {
         record(2, &b)
     }
 
-    /// 動態 wad 的資料列：帶檔頭長度與檔頭 CRC。
-    pub(crate) fn dynamic_row(src: &str, size: u32, crc: u32, header: (u32, u32)) -> Vec<u8> {
+    /// wad 的資料列：帶檔頭長度與檔頭 CRC。
+    pub(crate) fn header_row(
+        src: &str,
+        file_type: u32,
+        size: u32,
+        crc: u32,
+        header: (u32, u32),
+    ) -> Vec<u8> {
         let mut b = Vec::new();
         s(&mut b, src);
         s(&mut b, "");
-        for n in [DYNAMIC_WAD, size, header.0, 0, crc, header.1] {
+        for n in [file_type, size, header.0, 0, crc, header.1] {
             b.extend(n.to_le_bytes());
         }
         record(2, &b)
@@ -392,7 +405,7 @@ pub(crate) mod tests {
     fn dynamic_wads_are_checked_by_their_header() {
         let mut f = 1u32.to_le_bytes().to_vec();
         f.extend(schema("Mob", &PKG_FIELDS));
-        f.extend(dynamic_row("Data/m.wad", 100, 7, (10, 9)));
+        f.extend(header_row("Data/m.wad", DYNAMIC_WAD, 100, 7, (10, 9)));
         f.extend(row("Data/n.wad", "", 3, 100, 7));
         let got = parse_file_list(&f).unwrap();
         assert_eq!((got[0].header_size, got[0].header_crc), (10, 9));
