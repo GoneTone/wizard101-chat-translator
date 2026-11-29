@@ -1450,6 +1450,118 @@ mod tests {
         assert_eq!(file_crc(&dest, u64::MAX).unwrap(), entry.crc);
     }
 
+    /// 對官方伺服器實測整個流程：把 `W101_ROOT` 官網版的 Base 套件複製到暫存，清掉 Root.wad 幾段、改壞一個檔、刪一個 gzip 檔，
+    /// 檢查應只補這幾個且全部吻合清單；再檢查一次應是最新。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_install_updates_end_to_end() {
+        let src = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "PatchInfo/LatestFileList.bin",
+            "PatchClient/BankA/PatchConfig.xml",
+        ] {
+            put(root, rel, &fs::read(src.join(rel)).unwrap());
+        }
+        put(root, "LocalPackagesList.txt", b"");
+        let entries = parse_file_list(&fs::read(list_copy(root)).unwrap()).unwrap();
+        let base: Vec<&FileEntry> = entries.iter().filter(|e| e.package == "Base").collect();
+        for e in &base {
+            let dest = root.join(e.local_path());
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(src.join(e.local_path()), &dest).unwrap();
+        }
+        let wad = base.iter().find(|e| e.by_elements()).unwrap();
+        let mut bytes = fs::read(root.join(wad.local_path())).unwrap();
+        let (header, size) = (wad.header_size as usize, bytes.len());
+        for at in [header, size / 2, size - (512 << 10)] {
+            bytes[at..at + (512 << 10)].fill(0);
+        }
+        fs::write(root.join(wad.local_path()), bytes).unwrap();
+        let plain = base
+            .iter()
+            .filter(|e| e.file_type == 1 && e.size > 10_000)
+            .min_by_key(|e| e.size)
+            .unwrap();
+        let mut bytes = fs::read(root.join(plain.local_path())).unwrap();
+        bytes[100] ^= 0xff;
+        fs::write(root.join(plain.local_path()), bytes).unwrap();
+        let gz = base
+            .iter()
+            .filter(|e| e.file_type == 4 && e.size < 5 << 20)
+            .max_by_key(|e| e.size)
+            .unwrap();
+        fs::remove_file(root.join(gz.local_path())).unwrap();
+        println!(
+            "changed: {} (3 x 512 KiB), {}, removed {}",
+            wad.src, plain.src, gz.src
+        );
+
+        let inst = Install {
+            source: InstallSource::Official,
+            root: root.to_path_buf(),
+        };
+        let env = SystemPatchEnv::new();
+        let outcome = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(outcome.downloaded);
+        for e in &base {
+            assert_eq!(
+                file_crc(&root.join(e.local_path()), u64::MAX).unwrap(),
+                e.crc,
+                "{}",
+                e.src
+            );
+        }
+        assert!(!fetch::decoded_path(&root.join(wad.local_path())).exists());
+        let again = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(!again.downloaded);
+        println!("first: {outcome:?}, second: {again:?}");
+    }
+
+    /// 對官方伺服器實測一般檔案續傳：先用 Range 抓前段當暫存，續傳補完後要吻合清單；前段換成假資料則驗證不過（證明真的是接在後面）。
+    #[tokio::test]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_plain_download_resumes() {
+        let root = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let env = SystemPatchEnv::new();
+        let install = Install {
+            source: InstallSource::Official,
+            root: root.clone(),
+        };
+        let loc = env.list_location(&install).await.unwrap();
+        let list = fs::read(list_copy(&root)).unwrap();
+        assert_eq!(ki_crc(&list), loc.crc, "local list is not current");
+        let entries = parse_file_list(&list).unwrap();
+        let entry = entries
+            .iter()
+            .filter(|e| e.package == "Base" && e.file_type == 4 && e.size < 5 << 20)
+            .max_by_key(|e| e.size)
+            .unwrap();
+        let url = file_url(&loc, entry);
+        let head = env
+            .fetch_range(&url, 0, 100_000, &AtomicU64::new(0))
+            .await
+            .unwrap()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (prefix, should_pass) in [(head.clone(), true), (vec![0u8; head.len()], false)] {
+            let dest = dir.path().join("f");
+            let temp = fetch::temp_path(&dest);
+            fs::write(&temp, &prefix).unwrap();
+            let done = AtomicU64::new(0);
+            env.fetch(&url, &temp, &done, None).await.unwrap();
+            let size = fs::metadata(&temp).unwrap().len();
+            let result = install_file(entry, &temp, &dest);
+            println!(
+                "{}: downloaded file {size} bytes, done={}, install={result:?}",
+                entry.src,
+                done.load(Ordering::Relaxed)
+            );
+            assert_eq!(result.is_ok(), should_pass);
+        }
+    }
+
     /// 對真實安裝核對動態 wad 的檔頭規則；用 `W101_ROOT` 指定遊戲資料夾，不進 CI。
     #[test]
     #[ignore]
