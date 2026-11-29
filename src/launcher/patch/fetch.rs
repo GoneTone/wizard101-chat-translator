@@ -170,6 +170,7 @@ pub(crate) mod tests {
             file_type,
             size: body.len() as u32,
             crc: ki_crc(body),
+            ..FileEntry::default()
         }
     }
 

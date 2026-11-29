@@ -45,6 +45,7 @@ mod tests {
             file_type,
             size: 0,
             crc: 0,
+            ..FileEntry::default()
         }
     }
 
