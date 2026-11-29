@@ -1519,6 +1519,64 @@ mod tests {
         println!("first: {outcome:?}, second: {again:?}");
     }
 
+    /// 對官方伺服器實測動態 wad：複製 `W101_ROOT` 的 `W101_WAD_PACKAGE` 套件到暫存並改壞檔頭，檢查應只下載檔頭重建，有效元素與 `.utd` 跟原本一樣。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "downloads from the official patch server; run only with the user's consent"]
+    async fn real_dynamic_wad_rebuilds_end_to_end() {
+        let src = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let package = std::env::var("W101_WAD_PACKAGE").expect("W101_WAD_PACKAGE");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "PatchInfo/LatestFileList.bin",
+            "PatchClient/BankA/PatchConfig.xml",
+        ] {
+            put(root, rel, &fs::read(src.join(rel)).unwrap());
+        }
+        put(root, "LocalPackagesList.txt", package.as_bytes());
+        let entries = parse_file_list(&fs::read(list_copy(root)).unwrap()).unwrap();
+        for e in entries
+            .iter()
+            .filter(|e| e.package == "Base" || e.package == package)
+        {
+            let dest = root.join(e.local_path());
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(src.join(e.local_path()), &dest).unwrap();
+        }
+        let wad = entries
+            .iter()
+            .find(|e| e.package == package && e.file_type == DYNAMIC_WAD)
+            .unwrap();
+        let path = root.join(wad.local_path());
+        fs::copy(wad_utd(&src.join(wad.local_path())), wad_utd(&path)).unwrap();
+        let original_utd = fs::read(wad_utd(&path)).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[wad.header_size as usize - 1] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+
+        let inst = Install {
+            source: InstallSource::Official,
+            root: root.to_path_buf(),
+        };
+        let env = SystemPatchEnv::new();
+        let outcome = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(outcome.downloaded);
+        let (want, len) = wad.expected_crc().unwrap();
+        assert_eq!(file_crc(&path, len).unwrap(), want);
+        let mut got: Vec<_> = fs::read(wad_utd(&path))
+            .unwrap()
+            .chunks(16)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut was: Vec<_> = original_utd.chunks(16).map(<[u8]>::to_vec).collect();
+        got.sort();
+        was.sort();
+        println!("utd records: before={} after={}", was.len(), got.len());
+        assert_eq!(got, was);
+        let again = check_install(&inst, &env, &|_| {}).await.unwrap();
+        assert!(!again.downloaded);
+    }
+
     /// 對官方伺服器實測一般檔案續傳：先用 Range 抓前段當暫存，續傳補完後要吻合清單；前段換成假資料則驗證不過（證明真的是接在後面）。
     #[tokio::test]
     #[ignore = "downloads from the official patch server; run only with the user's consent"]
