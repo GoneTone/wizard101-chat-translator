@@ -248,12 +248,12 @@ struct WadResume {
 }
 
 impl WadResume {
-    /// 重試時留得住的位元組數，用來判斷這次失敗前有沒有進展。
+    /// 重試時留得住的位元組數，用來判斷這次失敗前有沒有進展；暫存被丟掉就是 0。
     fn kept(&self, work: &Path) -> u64 {
-        if self.whole {
-            fs::metadata(work).map_or(0, |m| m.len())
-        } else {
-            self.written.iter().map(|(_, len)| len).sum()
+        match fs::metadata(work) {
+            Err(_) => 0,
+            Ok(meta) if self.whole => meta.len(),
+            Ok(_) => self.written.iter().map(|(_, len)| len).sum(),
         }
     }
 
@@ -322,7 +322,11 @@ async fn fetch_wad<E: PatchEnv>(
         Ordering::Relaxed,
     );
     for (start, len) in prepared.ranges(RANGE_CHUNK) {
-        for (start, len) in resume.uncovered(start, len) {
+        let todo = resume.uncovered(start, len);
+        // 這次跳過的範圍上次已寫好，進度要算進去
+        let skipped = len - todo.iter().map(|(_, l)| l).sum::<u64>();
+        done.fetch_add(skipped, Ordering::Relaxed);
+        for (start, len) in todo {
             let Some(bytes) = env.fetch_range(url, start, len, done).await? else {
                 log(format!(
                     "[patch] server ignored Range for {}; downloading the whole file",
@@ -681,7 +685,7 @@ async fn download<E: PatchEnv>(
                 } else {
                     fs::metadata(&temp).map_or(0, |m| m.len())
                 };
-                // 有進展就重新計算次數；留得住的位元組只增不減才算，所以一定會結束
+                // 有進展就重新計算次數；只在超過目前最高紀錄時才算，紀錄有上限，所以一定會結束
                 if kept > kept_best {
                     kept_best = kept;
                     if retried > 0 {
@@ -1199,6 +1203,37 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
     }
 
+    /// 大元素跨好幾段：中斷後重試只補抓沒寫完的那段，進度不倒退。
+    #[tokio::test(start_paused = true)]
+    async fn a_large_element_resumes_from_its_written_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let big = vec![7u8; (RANGE_CHUNK + 1024) as usize];
+        let (full, header_len) = wad(&[("big", &big)], &[]);
+        let env = wad_env(WAD, &full, header_len);
+        let second = header_len as u64 + RANGE_CHUNK;
+        let first = format!("{WAD_URL} bytes={header_len}-{}", second - 1);
+        let second = format!("{WAD_URL} bytes={second}-{}", full.len() - 1);
+        env.fail(
+            &second,
+            &[PatchFailure::Download("connection reset".into())],
+        );
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!((env.fetch_count(&first), env.fetch_count(&second)), (1, 2));
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+        let total = full.len() as u64;
+        let mut best = 0;
+        for s in &statuses {
+            if let PatchStatus::Downloading { done, .. } = s {
+                assert!(*done <= total, "{statuses:?}");
+                best = best.max(*done);
+            }
+        }
+        assert_eq!(best, total);
+    }
+
     /// 沒有舊檔就全部用 Range 抓。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_missing_wad_is_fetched_element_by_element() {
@@ -1283,13 +1318,18 @@ mod tests {
     #[test]
     fn wad_resume_skips_written_ranges() {
         let resume = WadResume {
-            written: vec![(10, 5), (20, 5), (12, 2)],
+            written: vec![(20, 5), (10, 5)],
             whole: false,
         };
         assert_eq!(resume.uncovered(0, 30), [(0, 10), (15, 5), (25, 5)]);
         assert_eq!(resume.uncovered(11, 3), []);
+        assert_eq!(resume.uncovered(8, 20), [(8, 2), (15, 5), (25, 3)]);
         assert_eq!(resume.uncovered(14, 8), [(15, 5)]);
-        assert_eq!(resume.kept(Path::new("unused")), 12);
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("w");
+        assert_eq!(resume.kept(&work), 0);
+        fs::write(&work, b"x").unwrap();
+        assert_eq!(resume.kept(&work), 10);
     }
 
     /// 伺服器給的元素內容不對：重試用完就失敗，原檔與紀錄不動。

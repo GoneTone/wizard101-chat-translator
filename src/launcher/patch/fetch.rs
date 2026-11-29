@@ -211,7 +211,7 @@ pub fn install_file(
         return result;
     }
     if entry.by_elements() {
-        // 元素都驗過，整檔再驗一次才換上；不對就整個丟掉，重試時從頭組
+        // 整檔 CRC 對才換上；不對就整個丟掉，重試時從頭組
         let outcome = verify_and_swap(entry, &decoded, dest);
         let _ = fs::remove_file(&decoded);
         let _ = fs::remove_file(temp);
