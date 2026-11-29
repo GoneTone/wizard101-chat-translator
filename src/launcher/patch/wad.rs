@@ -13,7 +13,7 @@ use flate2::read::GzDecoder;
 use super::PatchFailure;
 use super::cache::file_stamp;
 use super::crc::ki_crc;
-use super::fetch::with_suffix;
+use super::fetch::{io_failure, with_suffix};
 use super::list::FileEntry;
 use crate::logs::log;
 
@@ -78,8 +78,11 @@ fn read_toc(r: &mut impl Read) -> io::Result<Vec<Element>> {
     Ok(out)
 }
 
-/// 新檔頭來自伺服器：每個元素都要落在檔頭之後、檔案大小之內。
+/// 新檔頭來自伺服器：檔頭與每個元素都要落在檔案大小之內，元素在檔頭之後。
 fn check_layout(elements: &[Element], header_size: u32, size: u32) -> Result<(), String> {
+    if header_size > size {
+        return Err(format!("header of {header_size} bytes exceeds {size}"));
+    }
     match elements.iter().find(|e| {
         e.offset < header_size || u64::from(e.offset) + u64::from(e.stored) > u64::from(size)
     }) {
@@ -118,10 +121,6 @@ fn utd_bytes(valid: &[&Element]) -> Vec<u8> {
         }
     }
     out
-}
-
-fn io_failure(e: io::Error) -> PatchFailure {
-    PatchFailure::Io(e.to_string())
 }
 
 /// 解壓下載的檔頭並驗長度與 CRC。
@@ -222,7 +221,7 @@ pub(crate) mod tests {
     use crate::launcher::patch::fetch::tests::gzip;
     use crate::launcher::patch::list::DYNAMIC_WAD;
 
-    /// 組一個 v1 wad：元素依序緊接在目錄後面，`stored` 為空的元素補零。
+    /// 組一個 v1 wad：元素依序緊接在目錄後面，`zeroed` 列的元素內容補零。
     pub(crate) fn wad(elements: &[(&str, &[u8])], zeroed: &[&str]) -> (Vec<u8>, usize) {
         let toc_len = 13
             + elements
@@ -339,6 +338,32 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"old");
     }
 
+    /// 版本 2 起目錄多一個旗標位元組；壓縮的元素占的是壓縮後大小。
+    #[test]
+    fn toc_reads_version_2_and_compressed_elements() {
+        let mut toc = MAGIC.to_vec();
+        for n in [2u32, 1] {
+            toc.extend(n.to_le_bytes());
+        }
+        toc.push(0);
+        for n in [40u32, 100, 30] {
+            toc.extend(n.to_le_bytes());
+        }
+        toc.push(1);
+        toc.extend(7u32.to_le_bytes());
+        toc.extend(2u32.to_le_bytes());
+        toc.extend(b"a\0");
+        let got = read_toc(&mut toc.as_slice()).unwrap();
+        let want = Element {
+            name: "a".into(),
+            offset: 40,
+            size: 100,
+            stored: 30,
+            crc: 7,
+        };
+        assert_eq!(got, [want]);
+    }
+
     /// 伺服器檔頭裡的元素超出檔案範圍就拒絕，不照著寫。
     #[test]
     fn elements_outside_the_file_are_rejected() {
@@ -348,6 +373,7 @@ pub(crate) mod tests {
         assert!(check_layout(&elements, header_len as u32, size).is_ok());
         assert!(check_layout(&elements, header_len as u32, size - 1).is_err());
         assert!(check_layout(&elements, header_len as u32 + 1, size).is_err());
+        assert!(check_layout(&[], size + 1, size).is_err());
     }
 
     /// 對真實動態 wad 原地重建一份到暫存資料夾：檔頭沒變時內容與 `.utd` 的元素都要一樣；用 `W101_WAD` 指定，不進 CI。

@@ -4,7 +4,7 @@ use std::io::Read;
 
 use flate2::read::GzDecoder;
 use wizard101_chat_translator::launcher::patch::crc::ki_crc;
-use wizard101_chat_translator::launcher::patch::list::{FileEntry, parse_file_list};
+use wizard101_chat_translator::launcher::patch::list::{DYNAMIC_WAD, FileEntry, parse_file_list};
 use wizard101_chat_translator::launcher::patch::server::list_location;
 use wizard101_chat_translator::launcher::patch::url::{file_url, is_gzip};
 use wizard101_chat_translator::net::download_client;
@@ -33,7 +33,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, u16, usi
 }
 
 fn decode(entry: &FileEntry, raw: Vec<u8>) -> Result<Vec<u8>, String> {
-    if !is_gzip(entry) {
+    if !is_gzip(entry) && entry.file_type != DYNAMIC_WAD {
         return Ok(raw);
     }
     let mut out = Vec::new();
@@ -77,12 +77,17 @@ async fn probe_download_rules() {
             let result = async {
                 let (raw, status, downloaded) = fetch(&client, &url).await?;
                 let bytes = decode(entry, raw)?;
-                let crc_ok = ki_crc(&bytes) == entry.crc;
-                let size_ok = bytes.len() as u64 == u64::from(entry.size);
+                // 動態 wad 只下載檔頭，比的是檔頭的長度與 CRC
+                let (size, crc) = if entry.file_type == DYNAMIC_WAD {
+                    (entry.header_size, entry.header_crc)
+                } else {
+                    (entry.size, entry.crc)
+                };
+                let crc_ok = ki_crc(&bytes) == crc;
+                let size_ok = bytes.len() as u64 == u64::from(size);
                 println!(
-                    "type {file_type}: url={url} status={status} downloaded={downloaded} decoded={} expected={} crc_ok={crc_ok}",
-                    bytes.len(),
-                    entry.size
+                    "type {file_type}: url={url} status={status} downloaded={downloaded} decoded={} expected={size} crc_ok={crc_ok}",
+                    bytes.len()
                 );
                 if crc_ok && size_ok {
                     Ok(())
@@ -98,4 +103,39 @@ async fn probe_download_rules() {
         }
     }
     assert!(failures.is_empty(), "probe failures: {failures:#?}");
+}
+
+/// 只抓一個動態 wad 的檔頭：清單用 `W101_ROOT` 安裝裡與伺服器 CRC 相同的那份，解壓後要等於本機檔頭；`W101_WAD_SRC` 指定檔名。
+#[tokio::test]
+#[ignore = "connects to the official patch server; run only with the user's consent"]
+async fn probe_dynamic_wad_header() {
+    let root = std::path::PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+    let src = std::env::var("W101_WAD_SRC").expect("W101_WAD_SRC");
+    let loc = list_location(HOST, PORT).await.expect("list location");
+    let list = std::fs::read(root.join("PatchInfo/LatestFileList.bin")).expect("local list");
+    assert_eq!(
+        ki_crc(&list),
+        loc.crc,
+        "local list is not the server's current list"
+    );
+    let entries = parse_file_list(&list).expect("parse list");
+    let entry = entries.iter().find(|e| e.src == src).expect("entry");
+    assert_eq!(entry.file_type, DYNAMIC_WAD);
+
+    let url = file_url(&loc, entry);
+    let client = download_client(&url);
+    let (raw, status, downloaded) = fetch(&client, &url).await.expect("download header");
+    let header = decode(entry, raw).expect("gunzip");
+    let local = std::fs::read(root.join(entry.local_path())).expect("local wad");
+    println!(
+        "url={url} status={status} downloaded={downloaded} compressed_header_size={} decoded={} header_size={}",
+        entry.compressed_header_size,
+        header.len(),
+        entry.header_size
+    );
+    assert_eq!(ki_crc(&header), entry.header_crc, "header crc");
+    assert!(
+        header == local[..header.len()],
+        "header differs from the local wad"
+    );
 }

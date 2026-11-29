@@ -48,7 +48,7 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     s.into()
 }
 
-fn io_failure(e: io::Error) -> PatchFailure {
+pub(crate) fn io_failure(e: io::Error) -> PatchFailure {
     PatchFailure::Io(e.to_string())
 }
 
@@ -131,7 +131,7 @@ pub fn install_file(
     let _ = fs::remove_file(temp);
     outcome?;
     if entry.file_type == 3 {
-        let _ = fs::remove_file(with_suffix(dest, ".utd"));
+        let _ = fs::remove_file(wad::utd_path(dest));
     }
     file_stamp(dest).ok_or_else(|| PatchFailure::Io(format!("cannot stat {}", dest.display())))
 }
