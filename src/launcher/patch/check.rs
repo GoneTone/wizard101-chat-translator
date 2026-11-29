@@ -15,7 +15,7 @@ use super::PatchFailure;
 use super::cache::{CacheRecord, PackageRecords, file_stamp, is_fresh, record_for, record_path};
 use super::crc::{ki_crc, ki_crc_reader};
 use super::fetch::{self, install_file};
-use super::list::{FileEntry, parse_file_list, read_local_packages, select};
+use super::list::{DYNAMIC_WAD, FileEntry, parse_file_list, read_local_packages, select};
 use super::server::{self, ListLocation};
 use super::url::{file_url, is_gzip};
 use crate::launcher::install::{Install, InstallSource};
@@ -294,8 +294,12 @@ async fn run<E: PatchEnv>(
         ));
         return Err(PatchFailure::GameOpen);
     }
-    let bytes: u64 = stale.iter().map(|e| u64::from(e.size)).sum();
-    let need = bytes.saturating_add(FREE_SPACE_MARGIN);
+    // 動態 wad 只下載檔頭，但重建時暫存檔是完整大小
+    let need = stale
+        .iter()
+        .map(|e| u64::from(e.size))
+        .sum::<u64>()
+        .saturating_add(FREE_SPACE_MARGIN);
     let free = env.free_space(&install.root)?;
     if free < need {
         log(format!(
@@ -303,6 +307,7 @@ async fn run<E: PatchEnv>(
         ));
         return Err(PatchFailure::NoSpace { need, free });
     }
+    let bytes = stale.iter().map(FileEntry::download_size).sum();
     download(&install.root, &loc, env, &stale, bytes, records, report).await?;
     Ok(true)
 }
@@ -485,9 +490,14 @@ async fn download<E: PatchEnv>(
             fs::create_dir_all(dir).map_err(io_failure(dir))?;
         }
         let url = file_url(loc, entry);
-        let size = u64::from(entry.size);
-        // gzip 檔的 size 是解壓後大小；難壓縮的資料壓完會比原檔略大
-        let limit = Some(if is_gzip(entry) {
+        let dynamic = entry.file_type == DYNAMIC_WAD;
+        let size = u64::from(if dynamic {
+            entry.header_size
+        } else {
+            entry.size
+        });
+        // gzip 檔（含動態 wad 的檔頭）的 size 是解壓後大小；難壓縮的資料壓完會比原檔略大
+        let limit = Some(if is_gzip(entry) || dynamic {
             size + size / 100 + 1024
         } else {
             size
@@ -532,8 +542,8 @@ async fn download<E: PatchEnv>(
         records.set(entry, record_for(entry, stamp))?;
         // 存不了就留在 dirty，結束時再試；紀錄只是快取，不中斷更新
         let _ = records.save(&entry.package);
-        // gzip 檔收到的是壓縮後位元組，每檔完成時校正成解壓後大小的累計
-        finished += u64::from(entry.size);
+        // gzip 檔收到的是壓縮後位元組，每檔完成時校正成與總數同一種算法的累計
+        finished += entry.download_size();
         done.store(finished, Ordering::Relaxed);
     }
     report(PatchStatus::Downloading {
@@ -616,8 +626,9 @@ impl Records {
 mod tests {
     use super::*;
     use crate::launcher::patch::fetch::tests::gzip;
-    use crate::launcher::patch::list::DYNAMIC_WAD;
     use crate::launcher::patch::list::tests::{PKG_FIELDS, dynamic_row, row, schema};
+    use crate::launcher::patch::wad::tests::wad;
+    use crate::launcher::patch::wad::utd_path as wad_utd;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
@@ -947,6 +958,32 @@ mod tests {
             assert_eq!((rec.crc, rec.size), (entry.crc, entry.size));
             assert_terminal(&statuses, PatchStatus::UpToDate);
         }
+    }
+
+    /// 官網版的動態 wad 檔頭變了：只下載檔頭、沿用沒變的元素，紀錄寫清單的整檔 CRC。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_official_dynamic_wad_is_rebuilt_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let new_elements: [(&str, &[u8]); 2] = [("a", b"AAAA"), ("b", b"bbbb")];
+        let (full, header_len) = wad(&new_elements, &[]);
+        let mut env = dynamic_env(&full, header_len);
+        let header_url = format!("{PREFIX}/Data/m.wad.hdr.gz");
+        env.bodies
+            .insert(header_url.clone(), gzip(&full[..header_len]));
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetched(), [LIST_URL.to_owned(), header_url]);
+        let dest = dir.path().join("Data/m.wad");
+        assert_eq!(fs::read(&dest).unwrap(), wad(&new_elements, &["b"]).0);
+        assert_eq!(fs::read(wad_utd(&dest)).unwrap().len(), 16);
+        let entry = &env.entries()[0];
+        let rec = record(dir.path(), entry).unwrap();
+        assert_eq!((rec.crc, rec.size), (entry.crc, entry.size));
+        assert_terminal(&statuses, PatchStatus::Updated);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -17,6 +17,8 @@ pub struct FileEntry {
     /// 動態 wad（FileType 5）檔頭的長度與 CRC；其他型別是 0。
     pub header_size: u32,
     pub header_crc: u32,
+    /// 動態 wad 檔頭壓縮後的大小，也就是要下載的位元組數。
+    pub compressed_header_size: u32,
 }
 
 /// 動態 wad：本機只有檔頭與遊戲抓過的元素，其餘補零，整檔 CRC 不會吻合清單。
@@ -29,6 +31,15 @@ impl FileEntry {
             &self.src
         } else {
             &self.tar
+        }
+    }
+
+    /// 下載的位元組數：動態 wad 只下載壓縮過的檔頭（缺資料時以未壓縮大小估）。
+    pub fn download_size(&self) -> u64 {
+        match (self.file_type, self.compressed_header_size) {
+            (DYNAMIC_WAD, 0) => u64::from(self.header_size),
+            (DYNAMIC_WAD, n) => u64::from(n),
+            _ => u64::from(self.size),
         }
     }
 
@@ -66,6 +77,7 @@ struct Columns {
     crc: usize,
     header_size: Option<usize>,
     header_crc: Option<usize>,
+    compressed_header_size: Option<usize>,
 }
 
 impl Schema {
@@ -88,6 +100,7 @@ impl Schema {
         let (file_type, size) = (typed("FileType", UINT)?, typed("Size", UINT)?);
         let crc = typed("CRC", UINT)?;
         let (header_size, header_crc) = (typed("HeaderSize", UINT)?, typed("HeaderCRC", UINT)?);
+        let compressed_header_size = typed("CompressedHeaderSize", UINT)?;
         Ok(match (src, tar, file_type, size, crc) {
             (Some(src), Some(tar), Some(file_type), Some(size), Some(crc)) => Some(Columns {
                 src,
@@ -97,6 +110,7 @@ impl Schema {
                 crc,
                 header_size,
                 header_crc,
+                compressed_header_size,
             }),
             _ => None,
         })
@@ -254,6 +268,9 @@ pub fn parse_file_list(bytes: &[u8]) -> Result<Vec<FileEntry>, String> {
                     crc: take(cols.crc).uint(),
                     header_size: cols.header_size.map_or(0, |i| take(i).uint()),
                     header_crc: cols.header_crc.map_or(0, |i| take(i).uint()),
+                    compressed_header_size: cols
+                        .compressed_header_size
+                        .map_or(0, |i| take(i).uint()),
                 };
                 check_entry(&entry)?;
                 out.push(entry);
