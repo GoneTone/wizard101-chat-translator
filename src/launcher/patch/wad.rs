@@ -12,10 +12,11 @@ use flate2::read::GzDecoder;
 
 use super::PatchFailure;
 use super::cache::file_stamp;
-use super::crc::ki_crc;
-use super::fetch::{io_failure, with_suffix};
+use super::crc::{ki_crc, ki_crc_reader};
+use super::fetch::io_failure;
 use super::list::FileEntry;
 use crate::logs::log;
+use crate::util::with_suffix;
 
 const MAGIC: &[u8; 5] = b"KIWAD";
 /// 元素名稱長度上限；真實 wad 的路徑遠短於此，超過就當成壞資料。
@@ -209,13 +210,10 @@ pub fn prepare(
     let mut old = File::open(dest).ok();
     let reusable = old_elements(old.as_mut());
     let (mut valid, mut missing) = (Vec::new(), Vec::new());
-    let (mut resumed, mut buf) = (0usize, Vec::new());
+    let mut resumed = 0usize;
     for e in elements {
         let end = u64::from(e.offset) + u64::from(e.stored);
-        if end <= had
-            && read_at(&mut out, e.offset, e.stored, &mut buf).is_ok()
-            && ki_crc(&buf) == e.crc
-        {
+        if end <= had && crc_at(&mut out, e.offset, e.stored).ok() == Some(e.crc) {
             resumed += 1;
             valid.push(e);
             continue;
@@ -223,14 +221,14 @@ pub fn prepare(
         let reused = match (reusable.get(&e.name), old.as_mut()) {
             (Some(prev), Some(file)) if (prev.size, prev.stored) == (e.size, e.stored) => {
                 // 補零或讀不到的元素 CRC 對不上，自然不會沿用
-                read_at(file, prev.offset, e.stored, &mut buf).is_ok() && ki_crc(&buf) == e.crc
+                crc_at(file, prev.offset, e.stored).ok() == Some(e.crc)
+                    && copy_at(file, prev.offset, &mut out, e.offset, e.stored)
+                        .map(|()| true)
+                        .map_err(io_failure)?
             }
             _ => false,
         };
         if reused {
-            out.seek(SeekFrom::Start(u64::from(e.offset)))
-                .and_then(|_| out.write_all(&buf))
-                .map_err(io_failure)?;
             valid.push(e);
         } else {
             missing.push(e);
@@ -248,10 +246,31 @@ pub fn prepare(
     Ok(Prepared { valid, missing })
 }
 
-fn read_at(file: &mut File, offset: u32, len: u32, buf: &mut Vec<u8>) -> io::Result<()> {
-    buf.resize(len as usize, 0);
+/// `file` 從 `offset` 起 `len` 位元組的 CRC；讀不滿算錯。串流計算，大元素也不整個讀進記憶體。
+fn crc_at(file: &mut File, offset: u32, len: u32) -> io::Result<u32> {
     file.seek(SeekFrom::Start(u64::from(offset)))?;
-    file.read_exact(buf)
+    let mut part = file.take(u64::from(len));
+    let crc = ki_crc_reader(&mut part)?;
+    if part.limit() != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(crc)
+}
+
+/// 把 `from` 的 `from_offset` 起 `len` 位元組串流複製到 `to` 的 `to_offset`。
+fn copy_at(
+    from: &mut File,
+    from_offset: u32,
+    to: &mut File,
+    to_offset: u32,
+    len: u32,
+) -> io::Result<()> {
+    from.seek(SeekFrom::Start(u64::from(from_offset)))?;
+    to.seek(SeekFrom::Start(u64::from(to_offset)))?;
+    if io::copy(&mut from.take(u64::from(len)), to)? != u64::from(len) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 /// 把下載到的一段寫進 `work` 的 `offset`。
@@ -269,10 +288,9 @@ pub fn write_at(work: &Path, offset: u64, bytes: &[u8]) -> Result<(), PatchFailu
 /// 下載完的缺漏元素逐一驗 CRC；有錯就回 `Download`，重試時 `prepare` 會保留驗過的部分。
 pub fn verify_missing(prepared: &Prepared, work: &Path) -> Result<(), PatchFailure> {
     let mut file = File::open(work).map_err(io_failure)?;
-    let mut buf = Vec::new();
-    for e in &prepared.missing {
-        read_at(&mut file, e.offset, e.stored, &mut buf).map_err(io_failure)?;
-        let crc = ki_crc(&buf);
+    // 空元素沒有內容可下載，整檔 CRC 會把關
+    for e in prepared.missing.iter().filter(|e| e.stored > 0) {
+        let crc = crc_at(&mut file, e.offset, e.stored).map_err(io_failure)?;
         if crc != e.crc {
             log(format!(
                 "[patch] downloaded element CRC mismatch: element={} offset={} size={} expected_crc={:08x} actual_crc={crc:08x}",

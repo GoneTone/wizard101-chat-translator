@@ -16,7 +16,7 @@ use super::url::is_gzip;
 use super::wad;
 use crate::logs::log;
 use crate::net::{content_range, error_chain};
-pub(crate) use crate::util::with_suffix;
+use crate::util::with_suffix;
 
 /// 下載暫存檔路徑：`<dest>.w101tmp`。
 pub fn temp_path(dest: &Path) -> PathBuf {
@@ -143,13 +143,15 @@ async fn write_stream(
 }
 
 /// 用 Range 下載 `url` 從 `start` 起的 `len` 位元組；伺服器要回 206、範圍相符，且剛好收到 `len` 位元組。
+///
+/// 伺服器不理 Range、回整檔（200）時回 `None`，由呼叫端改用整檔下載。
 pub async fn fetch_range(
     http: &reqwest::Client,
     url: &str,
     start: u64,
     len: u64,
     done: &AtomicU64,
-) -> Result<Vec<u8>, PatchFailure> {
+) -> Result<Option<Vec<u8>>, PatchFailure> {
     let end = start + len - 1;
     let fail = |what: String| {
         log(format!(
@@ -164,6 +166,12 @@ pub async fn fetch_range(
         .await
         .map_err(|e| fail(error_chain(e)))?;
     let status = response.status();
+    if status == reqwest::StatusCode::OK {
+        log(format!(
+            "[patch] range ignored by server: url={url} range={start}-{end}"
+        ));
+        return Ok(None);
+    }
     if status != reqwest::StatusCode::PARTIAL_CONTENT
         || content_range(&response) != Some((start, end))
     {
@@ -186,7 +194,7 @@ pub async fn fetch_range(
     if out.len() as u64 != len {
         return Err(fail(format!("received {} of {len} bytes", out.len())));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// 驗證下載內容的 CRC 與大小後換上 `dest`，回新檔的 `file_stamp`；失敗時 `dest` 不動。
@@ -381,11 +389,11 @@ pub(crate) mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf).await;
+            read_request(&mut s).await;
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort")
                 .await
                 .unwrap();
+            let _ = s.shutdown().await;
         });
         let url = format!("http://127.0.0.1:{port}/f");
         let dir = tempfile::tempdir().unwrap();
@@ -398,19 +406,33 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&temp).unwrap(), b"short");
     }
 
+    /// 讀完整個請求標頭：沒讀完就關連線，Windows 會送 reset 讓用戶端讀不到回應。
+    async fn read_request(s: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&request).to_ascii_lowercase()
+    }
+
     async fn serve_once(status: &'static str, body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf).await;
+            read_request(&mut s).await;
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             s.write_all(head.as_bytes()).await.unwrap();
             s.write_all(&body).await.unwrap();
+            let _ = s.shutdown().await;
         });
         format!("http://127.0.0.1:{port}/f")
     }
@@ -466,15 +488,14 @@ pub(crate) mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let request = read_request(&mut s).await;
             let range = request
                 .lines()
                 .find_map(|l| l.strip_prefix("range: bytes="))
                 .unwrap_or("")
                 .to_owned();
             s.write_all(&respond(&range)).await.unwrap();
+            let _ = s.shutdown().await;
         });
         format!("http://127.0.0.1:{port}/f")
     }
@@ -549,19 +570,44 @@ pub(crate) mod tests {
         let done = AtomicU64::new(0);
         let http = crate::net::download_client(&url);
         let bytes = fetch_range(&http, &url, 3, 4, &done).await.unwrap();
-        assert_eq!(bytes, b"3456");
+        assert_eq!(bytes.as_deref(), Some(&b"3456"[..]));
         assert_eq!(done.load(Ordering::Relaxed), 4);
     }
 
-    /// 伺服器不理 Range 回整檔（200）、或回的範圍不對、或少給：一律失敗，不寫錯位置。
+    /// 伺服器不理 Range 回整檔（200）：回 `None` 讓呼叫端改整檔下載。
+    #[tokio::test]
+    async fn fetch_range_reports_an_ignored_range() {
+        let url = serve_range(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec()
+        })
+        .await;
+        let http = crate::net::download_client(&url);
+        let result = fetch_range(&http, &url, 3, 4, &AtomicU64::new(0)).await;
+        assert_eq!(result, Ok(None));
+    }
+
+    /// 伺服器回 Range 時 200 就從頭寫，不接在舊內容後面。
+    #[tokio::test]
+    async fn fetch_to_restarts_when_the_server_ignores_the_range() {
+        let url = serve_range(|range| {
+            assert_eq!(range, "5-");
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("f.w101tmp");
+        fs::write(&temp, b"xxxxx").unwrap();
+        let done = AtomicU64::new(0);
+        let http = crate::net::download_client(&url);
+        fetch_to(&http, &url, &temp, &done, Some(10)).await.unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), b"0123456789");
+        assert_eq!(done.load(Ordering::Relaxed), 10);
+    }
+
+    /// 回的範圍不對或少給：失敗，不寫錯位置。
     #[tokio::test]
     async fn fetch_range_rejects_anything_but_the_exact_range() {
-        let responses: [Vec<u8>; 3] = [
-            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
-                .to_vec(),
-            partial(2, 5, 10, b"2345"),
-            partial(3, 6, 10, b"34"),
-        ];
+        let responses: [Vec<u8>; 2] = [partial(2, 5, 10, b"2345"), partial(3, 6, 10, b"34")];
         for response in responses {
             let url = serve_range(move |_| response).await;
             let http = crate::net::download_client(&url);

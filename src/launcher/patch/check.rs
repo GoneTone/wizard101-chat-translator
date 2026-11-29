@@ -58,14 +58,14 @@ pub trait PatchEnv: Sync {
         done: &AtomicU64,
         limit: Option<u64>,
     ) -> impl Future<Output = Result<(), PatchFailure>> + Send;
-    /// 用 Range 下載 `url` 從 `start` 起的 `len` 位元組，每塊累加 `done`。
+    /// 用 Range 下載 `url` 從 `start` 起的 `len` 位元組，每塊累加 `done`；伺服器不理 Range（回 200）時回 `None`。
     fn fetch_range(
         &self,
         url: &str,
         start: u64,
         len: u64,
         done: &AtomicU64,
-    ) -> impl Future<Output = Result<Vec<u8>, PatchFailure>> + Send;
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, PatchFailure>> + Send;
     fn install_busy(&self, root: &Path) -> impl Future<Output = bool> + Send;
     fn free_space(&self, dir: &Path) -> Result<u64, PatchFailure>;
     /// 算檔案 CRC 的函式；測試換成會模擬檔案被鎖住的版本。
@@ -115,7 +115,7 @@ impl PatchEnv for SystemPatchEnv {
         start: u64,
         len: u64,
         done: &AtomicU64,
-    ) -> Result<Vec<u8>, PatchFailure> {
+    ) -> Result<Option<Vec<u8>>, PatchFailure> {
         fetch::fetch_range(&self.http, url, start, len, done).await
     }
 
@@ -203,7 +203,7 @@ pub async fn check_install<E: PatchEnv>(
 
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 暫時性失敗後每次重試前等的時間；用完就放棄（官方啟動器也是連續失敗 12 次才放棄）。
+/// 暫時性失敗後每次重試前等的時間；連續 12 次沒有進展就放棄。
 const RETRY_DELAYS: [Duration; 12] = {
     let s = Duration::from_secs;
     [
@@ -213,54 +213,91 @@ const RETRY_DELAYS: [Duration; 12] = {
         s(5),
         s(5),
         s(5),
-        s(1),
-        s(2),
-        s(3),
+        s(5),
+        s(5),
+        s(5),
         s(5),
         s(5),
         s(5),
     ]
 };
-/// 前幾次重試保留暫存續傳，之後清掉暫存從頭下載。
-const RESUMING_RETRIES: usize = 6;
-/// 一般 wad 每個 Range 請求的上限；中斷時只重抓這一段。
+/// 一般 wad 每個 Range 請求的上限；中斷時只重抓沒寫完的那段。
 const RANGE_CHUNK: u64 = 8 << 20;
 
-/// 暫時性失敗（`Download`／`Io`）且還有次數時記 log 並等一下，續傳次數用完後先清掉 `dest` 的暫存；回 `true` 表示要再試。
-async fn retry<T>(
-    retried: &mut usize,
-    src: &str,
-    dest: &Path,
-    result: &Result<T, PatchFailure>,
-) -> bool {
+/// 暫時性失敗（`Download`／`Io`）且還有次數時記 log 並等一下；回 `true` 表示要再試（暫存保留，下次接著下載）。
+async fn retry<T>(retried: &mut usize, src: &str, result: &Result<T, PatchFailure>) -> bool {
     let (Err(e @ (PatchFailure::Download(_) | PatchFailure::Io(_))), Some(&delay)) =
         (result, RETRY_DELAYS.get(*retried))
     else {
         return false;
     };
     *retried += 1;
-    let fresh = *retried > RESUMING_RETRIES;
     log(format!(
-        "[patch] retry {retried}/{} for {src} ({}): {e:?}",
-        RETRY_DELAYS.len(),
-        if fresh { "from scratch" } else { "resuming" }
+        "[patch] retry {retried}/{} for {src}: {e:?}",
+        RETRY_DELAYS.len()
     ));
-    if fresh {
-        fetch::remove_temps(dest);
-    }
     tokio::time::sleep(delay).await;
     true
 }
 
-/// 一般 wad：抓檔頭、沿用沒變的元素，只用 Range 下載缺的部分到重組暫存；中斷時保留暫存，重試時從驗過的元素接著抓。
+/// 一般 wad 在這次檢查裡已寫進重組暫存的範圍，重試時跳過；伺服器不理 Range 時改成整檔續傳。
+#[derive(Default)]
+struct WadResume {
+    written: Vec<(u64, u64)>,
+    whole: bool,
+}
+
+impl WadResume {
+    /// 重試時留得住的位元組數，用來判斷這次失敗前有沒有進展。
+    fn kept(&self, work: &Path) -> u64 {
+        if self.whole {
+            fs::metadata(work).map_or(0, |m| m.len())
+        } else {
+            self.written.iter().map(|(_, len)| len).sum()
+        }
+    }
+
+    /// `start` 起 `len` 位元組裡還沒寫過的部分。
+    fn uncovered(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        let mut covered: Vec<(u64, u64)> = self
+            .written
+            .iter()
+            .map(|&(s, l)| (s.max(start), (s + l).min(end)))
+            .filter(|(s, e)| s < e)
+            .collect();
+        covered.sort_unstable();
+        let (mut at, mut out) = (start, Vec::new());
+        for (s, e) in covered {
+            if s > at {
+                out.push((at, s - at));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+        out
+    }
+}
+
+/// 一般 wad：抓檔頭、沿用沒變的元素，只用 Range 下載缺的部分到重組暫存；中斷時保留暫存，重試時從驗過的元素與寫過的範圍接著抓。
 async fn fetch_wad<E: PatchEnv>(
     env: &E,
     url: &str,
     entry: &FileEntry,
     dest: &Path,
     done: &AtomicU64,
+    resume: &mut WadResume,
 ) -> Result<(), PatchFailure> {
     let (temp, work) = (fetch::temp_path(dest), fetch::decoded_path(dest));
+    if !work.exists() {
+        *resume = WadResume::default();
+    }
+    let size = u64::from(entry.size);
+    if resume.whole {
+        return env.fetch(url, &work, done, Some(size)).await;
+    }
     let read = |entry: &FileEntry, temp: &Path| {
         let (e, t) = (entry.clone(), temp.to_path_buf());
         blocking(move || wad::read_header(&t, &e))
@@ -268,10 +305,10 @@ async fn fetch_wad<E: PatchEnv>(
     let header = match read(entry, &temp).await {
         Ok(header) => header,
         Err(_) => {
-            // 檔頭不到 1 MB：不完整就整個重抓
+            // 檔頭只有幾 MB：不完整就整個重抓
             let _ = fs::remove_file(&temp);
-            let size = u64::from(entry.header_size);
-            let limit = Some(size + size / 100 + 1024);
+            let header_size = u64::from(entry.header_size);
+            let limit = Some(header_size + header_size / 100 + 1024);
             env.fetch(&header_url(url), &temp, &AtomicU64::new(0), limit)
                 .await?;
             read(entry, &temp).await?
@@ -279,15 +316,36 @@ async fn fetch_wad<E: PatchEnv>(
     };
     let (e, w, d) = (entry.clone(), work.clone(), dest.to_path_buf());
     let prepared = Arc::new(blocking(move || wad::prepare(&e, &header, &w, &d)).await?);
-    let missing = prepared.missing_bytes();
-    done.fetch_add(u64::from(entry.size) - missing, Ordering::Relaxed);
+    let base = done.load(Ordering::Relaxed);
+    done.fetch_add(
+        size.saturating_sub(prepared.missing_bytes()),
+        Ordering::Relaxed,
+    );
     for (start, len) in prepared.ranges(RANGE_CHUNK) {
-        let bytes = env.fetch_range(url, start, len, done).await?;
-        let w = work.clone();
-        blocking(move || wad::write_at(&w, start, &bytes)).await?;
+        for (start, len) in resume.uncovered(start, len) {
+            let Some(bytes) = env.fetch_range(url, start, len, done).await? else {
+                log(format!(
+                    "[patch] server ignored Range for {}; downloading the whole file",
+                    entry.src
+                ));
+                resume.whole = true;
+                resume.written.clear();
+                done.store(base, Ordering::Relaxed);
+                fs::remove_file(&work).map_err(io_failure(&work))?;
+                return env.fetch(url, &work, done, Some(size)).await;
+            };
+            let w = work.clone();
+            blocking(move || wad::write_at(&w, start, &bytes)).await?;
+            resume.written.push((start, len));
+        }
     }
     let (p, w) = (prepared.clone(), work.clone());
-    blocking(move || wad::verify_missing(&p, &w)).await
+    let verified = blocking(move || wad::verify_missing(&p, &w)).await;
+    if verified.is_err() {
+        // 寫過的範圍裡有錯的資料：全部重抓
+        resume.written.clear();
+    }
+    verified
 }
 
 fn io_failure(path: &Path) -> impl Fn(io::Error) -> PatchFailure + '_ {
@@ -420,7 +478,7 @@ async fn load_list<E: PatchEnv>(
             let mut retried = 0;
             loop {
                 let result = env.fetch(&loc.url, &temp, &AtomicU64::new(0), limit).await;
-                if !retry(&mut retried, &loc.url, &list_copy(root), &result).await {
+                if !retry(&mut retried, &loc.url, &result).await {
                     break result;
                 }
             }?;
@@ -584,14 +642,15 @@ async fn download<E: PatchEnv>(
         } else {
             size
         });
-        let mut retried = 0;
+        let (mut retried, mut kept_best) = (0, 0);
+        let mut resume = WadResume::default();
         let installed = loop {
             // 失敗那次已收到的位元組不算進進度
             done.store(finished, Ordering::Relaxed);
             let fetched = {
                 let fetch = async {
                     if entry.by_elements() {
-                        fetch_wad(env, &url, entry, &dest, &done).await
+                        fetch_wad(env, &url, entry, &dest, &done, &mut resume).await
                     } else {
                         env.fetch(&url, &temp, &done, limit).await
                     }
@@ -616,7 +675,25 @@ async fn download<E: PatchEnv>(
                 }
                 Err(e) => Err(e),
             };
-            if !retry(&mut retried, &entry.src, &dest, &installed).await {
+            if installed.is_err() {
+                let kept = if entry.by_elements() {
+                    resume.kept(&fetch::decoded_path(&dest))
+                } else {
+                    fs::metadata(&temp).map_or(0, |m| m.len())
+                };
+                // 有進展就重新計算次數；留得住的位元組只增不減才算，所以一定會結束
+                if kept > kept_best {
+                    kept_best = kept;
+                    if retried > 0 {
+                        log(format!(
+                            "[patch] {} made progress ({kept} bytes kept); retry count reset",
+                            entry.src
+                        ));
+                    }
+                    retried = 0;
+                }
+            }
+            if !retry(&mut retried, &entry.src, &installed).await {
                 break installed;
             }
         };
@@ -748,6 +825,10 @@ mod tests {
         busy: AtomicBool,
         /// 下載這個網址後遊戲被開起來。
         busy_after: Option<String>,
+        /// 伺服器不理 Range（回整檔）。
+        ranges_ignored: bool,
+        /// 失敗時暫存檔變長（模擬每次都收到更多再斷線）。
+        grow_on_failure: bool,
         free: u64,
         hasher: Hasher,
         fetched: Mutex<Vec<String>>,
@@ -776,6 +857,8 @@ mod tests {
                 saw_temp: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
                 busy_after: None,
+                ranges_ignored: false,
+                grow_on_failure: false,
                 free: u64::MAX,
                 hasher: file_crc,
                 fetched: Mutex::new(Vec::new()),
@@ -840,7 +923,13 @@ mod tests {
                 .get_mut(url)
                 .and_then(|errors| (!errors.is_empty()).then(|| errors.remove(0)));
             if let Some(failure) = failure {
-                fs::write(temp, b"partial").unwrap();
+                let mut kept = if self.grow_on_failure {
+                    fs::read(temp).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                kept.extend_from_slice(b"partial");
+                fs::write(temp, kept).unwrap();
                 done.fetch_add(7, Ordering::Relaxed);
                 return Err(failure);
             }
@@ -868,7 +957,7 @@ mod tests {
             start: u64,
             len: u64,
             done: &AtomicU64,
-        ) -> Result<Vec<u8>, PatchFailure> {
+        ) -> Result<Option<Vec<u8>>, PatchFailure> {
             let key = format!("{url} bytes={start}-{}", start + len - 1);
             self.fetched.lock().unwrap().push(key.clone());
             let failure = self
@@ -884,9 +973,12 @@ mod tests {
                 .bodies
                 .get(url)
                 .ok_or_else(|| PatchFailure::Download("HTTP 404".into()))?;
+            if self.ranges_ignored {
+                return Ok(None);
+            }
             let bytes = body[start as usize..(start + len) as usize].to_vec();
             done.fetch_add(len, Ordering::Relaxed);
-            Ok(bytes)
+            Ok(Some(bytes))
         }
 
         async fn install_busy(&self, _root: &Path) -> bool {
@@ -1107,6 +1199,99 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
     }
 
+    /// 沒有舊檔就全部用 Range 抓。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_wad_is_fetched_element_by_element() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        let env = wad_env(WAD, &full, header_len);
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        let range = format!("{WAD_URL} bytes={header_len}-{}", full.len() - 1);
+        assert_eq!(env.fetch_count(&range), 1);
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+    }
+
+    /// 伺服器不理 Range：改成整檔下載，整檔 CRC 對就換上。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wad_falls_back_to_a_whole_download_when_ranges_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"bbbb")], &[]);
+        let mut env = wad_env(WAD, &full, header_len);
+        env.ranges_ignored = true;
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetch_count(WAD_URL), 1);
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
+        assert!(
+            statuses
+                .iter()
+                .all(|s| !matches!(s, PatchStatus::Downloading { done, total } if done > total)),
+            "{statuses:?}"
+        );
+    }
+
+    /// 元素都對、整檔 CRC 卻不吻合清單：不換上，重試用完就失敗。
+    #[tokio::test(start_paused = true)]
+    async fn a_wad_that_fails_the_whole_file_crc_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"aaaa")], &[]);
+        let mut env = FakeEnv::new(&[("Base", "Data/m.wad", &full)]);
+        let mut list = 1u32.to_le_bytes().to_vec();
+        list.extend(schema("Base", &PKG_FIELDS));
+        let header = (header_len as u32, ki_crc(&full[..header_len]));
+        let size = full.len() as u32;
+        list.extend(header_row("Data/m.wad", WAD, size, 0x1234, header));
+        env.set_list(list);
+        env.bodies.insert(
+            format!("{PREFIX}/Data/m.wad.hdr.gz"),
+            gzip(&full[..header_len]),
+        );
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(matches!(result, Err(PatchFailure::Download(m)) if m.contains("CRC mismatch")));
+        assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), old);
+        assert!(!fetch::decoded_path(&dir.path().join("Data/m.wad")).exists());
+    }
+
+    /// 每次失敗前都有收到更多資料：重試次數重新計算，不會因為斷線次數多而放棄。
+    #[tokio::test(start_paused = true)]
+    async fn retries_restart_counting_while_downloads_make_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let mut env = FakeEnv::new(&[("Base", "Bin/a.dll", b"new!")]);
+        env.grow_on_failure = true;
+        let a = format!("{PREFIX}/Bin/a.dll");
+        let reset = PatchFailure::Download("connection reset".into());
+        env.fail(&a, &vec![reset; RETRY_DELAYS.len() * 2]);
+        put(dir.path(), "Bin/a.dll", b"old");
+
+        let (result, _) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetch_count(&a), RETRY_DELAYS.len() * 2 + 1);
+    }
+
+    #[test]
+    fn wad_resume_skips_written_ranges() {
+        let resume = WadResume {
+            written: vec![(10, 5), (20, 5), (12, 2)],
+            whole: false,
+        };
+        assert_eq!(resume.uncovered(0, 30), [(0, 10), (15, 5), (25, 5)]);
+        assert_eq!(resume.uncovered(11, 3), []);
+        assert_eq!(resume.uncovered(14, 8), [(15, 5)]);
+        assert_eq!(resume.kept(Path::new("unused")), 12);
+    }
+
     /// 伺服器給的元素內容不對：重試用完就失敗，原檔與紀錄不動。
     #[tokio::test(start_paused = true)]
     async fn a_corrupt_wad_element_keeps_the_original() {
@@ -1158,7 +1343,7 @@ mod tests {
             start: u64,
             len: u64,
             done: &AtomicU64,
-        ) -> Result<Vec<u8>, PatchFailure> {
+        ) -> Result<Option<Vec<u8>>, PatchFailure> {
             if self.ranges.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
                 return Err(PatchFailure::Download("simulated drop".into()));
             }
@@ -1210,11 +1395,14 @@ mod tests {
 
         let url = file_url(&loc, &entry);
         let done = AtomicU64::new(0);
-        let first = fetch_wad(&env, &url, &entry, &dest, &done).await;
+        let mut resume = WadResume::default();
+        let first = fetch_wad(&env, &url, &entry, &dest, &done, &mut resume).await;
         println!("first attempt: {first:?}");
         assert!(first.is_err());
         let after_first = env.ranges.load(Ordering::SeqCst);
-        fetch_wad(&env, &url, &entry, &dest, &done).await.unwrap();
+        fetch_wad(&env, &url, &entry, &dest, &done, &mut resume)
+            .await
+            .unwrap();
         let total = env.ranges.load(Ordering::SeqCst);
         println!("ranges: first attempt={after_first} total={total}");
         let stamp = install_file(&entry, &fetch::temp_path(&dest), &dest).unwrap();

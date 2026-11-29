@@ -14,10 +14,10 @@ pub struct FileEntry {
     pub file_type: u32,
     pub size: u32,
     pub crc: u32,
-    /// 動態 wad（FileType 5）檔頭的長度與 CRC；其他型別是 0。
+    /// wad 檔頭的長度與 CRC；不是 wad 的檔案是 0。
     pub header_size: u32,
     pub header_crc: u32,
-    /// 動態 wad 檔頭壓縮後的大小，也就是要下載的位元組數。
+    /// wad 檔頭壓縮後的大小。
     pub compressed_header_size: u32,
 }
 
