@@ -94,11 +94,18 @@
 
 ### 下載網址
 
-- 已實測（`FileType` 1、3、4、5 各兩個檔，CRC 與大小皆相符）：`URLPrefix + "/" + SrcFileName`，`FileType` 4 再加 `.gz`（下載後解壓），最後接 `URLSuffix`（實測為空）。`FileType` 5 直接整檔 GET 即可，不必分段。
+- 已實測（`FileType` 1、3、4、5 各兩個檔，CRC 與大小皆相符）：`URLPrefix + "/" + SrcFileName`，`FileType` 4 再加 `.gz`（下載後解壓），最後接 `URLSuffix`（實測為空）。`FileType` 5 的整檔也能直接 GET，但官方不這樣更新，見下方「動態 wad」。
 - `TarFileName` 非空時是本機存放路徑，否則用 `SrcFileName`（未實測）。
 - 官方對大檔另有 HTTP Range 分段下載，wad 的 header 另有 `.wad.hdr.gz`；本工具不需要。
 - 下載 `FileType` 3 的檔案前，官方會先刪掉同名的 `.utd` 檔。
-- `HeaderSize`／`CompressedHeaderSize`／`HeaderCRC` 的用途未查到。
+
+### 動態 wad（`FileType` 5）
+
+- 這 40 個大型 `.wad` 在本機只有檔頭（元素目錄，長度＝`HeaderSize`）與遊戲已經抓過的元素，其餘元素補零，由遊戲邊玩邊下載。所以整檔 CRC 不會等於清單的 `CRC`。
+- `<wad>.utd` 列出內容有效的元素，每筆 16 bytes：u32 0、u32 位置、u32 存放大小（壓縮時是壓縮後大小）、u32 CRC；沒有表頭。
+- 官方檢查：檔案大小＝`Size`，且前 `HeaderSize` 位元組的 CRC＝`HeaderCRC`，就是最新；`Size`、`HeaderSize`、`HeaderCRC` 任一為 0 一律當成要更新。本機官網版 36 個、Steam 版 40 個動態 wad 實測都符合這條規則。
+- 官方更新：網址裡的 `.wad` 換成 `.wad.hdr.gz`，下載壓縮過的檔頭（`CompressedHeaderSize` 位元組），解壓後驗長度與 `HeaderCRC`。再依新目錄重建本體：舊檔裡同名、大小與存放大小相同，且舊資料 CRC 等於新元素 CRC 的元素照搬，其餘補零。先刪舊 `.utd`、換上新檔，再寫新的 `.utd`，只列照搬的元素。檢查紀錄存清單的整檔 `CRC`。已實測下載一個檔頭，解壓後與本機檔頭相同。
+- wad 目錄格式（v1）：`KIWAD`、u32 版本、u32 數量（版本 2 起多一個旗標位元組），每個元素 u32 位置、u32 大小、u32 壓縮後大小、u8 是否壓縮、u32 CRC、u32 名稱長度（含結尾 0）、名稱。
 
 ## 設計
 

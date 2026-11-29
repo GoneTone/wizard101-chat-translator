@@ -7,6 +7,7 @@ pub mod fetch;
 pub mod list;
 pub mod server;
 pub mod url;
+pub mod wad;
 
 pub use check::{PatchEnv, PatchOutcome, PatchStatus, SystemPatchEnv, check_install};
 

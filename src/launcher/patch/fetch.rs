@@ -11,8 +11,9 @@ use futures_util::StreamExt;
 use super::PatchFailure;
 use super::cache::file_stamp;
 use super::crc::ki_crc_reader;
-use super::list::FileEntry;
+use super::list::{DYNAMIC_WAD, FileEntry};
 use super::url::is_gzip;
+use super::wad;
 use crate::logs::log;
 use crate::net::error_chain;
 
@@ -26,9 +27,10 @@ fn decoded_path(dest: &Path) -> PathBuf {
     with_suffix(dest, ".w101tmp2")
 }
 
-/// 刪掉 `dest` 上次中斷留下的下載與解壓暫存。
+/// 刪掉 `dest` 上次中斷留下的下載、解壓與 `.utd` 暫存。
 pub fn remove_temps(dest: &Path) {
-    for temp in [temp_path(dest), decoded_path(dest)] {
+    let utd_temp = with_suffix(&wad::utd_path(dest), ".w101tmp");
+    for temp in [temp_path(dest), decoded_path(dest), utd_temp] {
         if let Err(e) = fs::remove_file(&temp)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -40,13 +42,13 @@ pub fn remove_temps(dest: &Path) {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(suffix);
     s.into()
 }
 
-fn io_failure(e: io::Error) -> PatchFailure {
+pub(crate) fn io_failure(e: io::Error) -> PatchFailure {
     PatchFailure::Io(e.to_string())
 }
 
@@ -112,6 +114,12 @@ pub fn install_file(
     dest: &Path,
 ) -> Result<(u64, u64), PatchFailure> {
     let decoded = decoded_path(dest);
+    if entry.file_type == DYNAMIC_WAD {
+        let result = wad::rebuild(entry, temp, &decoded, dest);
+        let _ = fs::remove_file(&decoded);
+        let _ = fs::remove_file(temp);
+        return result;
+    }
     let outcome = if is_gzip(entry) {
         gunzip(temp, &decoded, u64::from(entry.size))
             .map_err(|e| PatchFailure::Download(format!("gunzip failed: {e}")))
@@ -123,7 +131,7 @@ pub fn install_file(
     let _ = fs::remove_file(temp);
     outcome?;
     if entry.file_type == 3 {
-        let _ = fs::remove_file(with_suffix(dest, ".utd"));
+        let _ = fs::remove_file(wad::utd_path(dest));
     }
     file_stamp(dest).ok_or_else(|| PatchFailure::Io(format!("cannot stat {}", dest.display())))
 }
@@ -170,6 +178,7 @@ pub(crate) mod tests {
             file_type,
             size: body.len() as u32,
             crc: ki_crc(body),
+            ..FileEntry::default()
         }
     }
 

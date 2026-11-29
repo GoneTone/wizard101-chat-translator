@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use super::PatchFailure;
 use super::cache::{CacheRecord, PackageRecords, file_stamp, is_fresh, record_for, record_path};
 use super::crc::{ki_crc, ki_crc_reader};
 use super::fetch::{self, install_file};
-use super::list::{FileEntry, parse_file_list, read_local_packages, select};
+use super::list::{DYNAMIC_WAD, FileEntry, parse_file_list, read_local_packages, select};
 use super::server::{self, ListLocation};
 use super::url::{file_url, is_gzip};
 use crate::launcher::install::{Install, InstallSource};
@@ -59,7 +59,7 @@ pub trait PatchEnv: Sync {
     fn install_busy(&self, root: &Path) -> impl Future<Output = bool> + Send;
     fn free_space(&self, dir: &Path) -> Result<u64, PatchFailure>;
     /// 算檔案 CRC 的函式；測試換成會模擬檔案被鎖住的版本。
-    fn hasher(&self) -> fn(&Path) -> io::Result<u32> {
+    fn hasher(&self) -> Hasher {
         file_crc
     }
 }
@@ -294,8 +294,12 @@ async fn run<E: PatchEnv>(
         ));
         return Err(PatchFailure::GameOpen);
     }
-    let bytes: u64 = stale.iter().map(|e| u64::from(e.size)).sum();
-    let need = bytes.saturating_add(FREE_SPACE_MARGIN);
+    // 動態 wad 只下載檔頭，但重建時暫存檔是完整大小
+    let need = stale
+        .iter()
+        .map(|e| u64::from(e.size))
+        .sum::<u64>()
+        .saturating_add(FREE_SPACE_MARGIN);
     let free = env.free_space(&install.root)?;
     if free < need {
         log(format!(
@@ -303,6 +307,7 @@ async fn run<E: PatchEnv>(
         ));
         return Err(PatchFailure::NoSpace { need, free });
     }
+    let bytes = stale.iter().map(FileEntry::download_size).sum();
     download(&install.root, &loc, env, &stale, bytes, records, report).await?;
     Ok(true)
 }
@@ -366,7 +371,7 @@ async fn scan(
     selected: Vec<FileEntry>,
     records: &mut Records,
     report: &(dyn Fn(PatchStatus) + Sync),
-    hash: fn(&Path) -> io::Result<u32>,
+    hash: Hasher,
 ) -> Result<Scanned, PatchFailure> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut taken = std::mem::replace(records, Records::new(root));
@@ -398,7 +403,7 @@ fn scan_files(
     selected: &[FileEntry],
     records: &mut Records,
     report: &dyn Fn(PatchStatus),
-    hash: fn(&Path) -> io::Result<u32>,
+    hash: Hasher,
 ) -> Result<Scanned, PatchFailure> {
     let started = Instant::now();
     let total = selected.len() as u64;
@@ -409,11 +414,11 @@ fn scan_files(
         let dest = root.join(entry.local_path());
         let stamp = file_stamp(&dest);
         if !is_fresh(records.get(entry)?, entry, stamp) {
-            match stamp {
-                Some(stamp) if stamp.0 == u64::from(entry.size) => {
+            match (stamp, entry.expected_crc()) {
+                (Some(stamp), Some((want, len))) if stamp.0 == u64::from(entry.size) => {
                     hashed += 1;
-                    match hash(&dest) {
-                        Ok(crc) if crc == entry.crc => {
+                    match hash(&dest, len) {
+                        Ok(crc) if crc == want => {
                             records.set(entry, record_for(entry, stamp))?;
                         }
                         Ok(_) => stale.push(entry.clone()),
@@ -452,8 +457,11 @@ fn is_locked(e: &io::Error) -> bool {
     )
 }
 
-fn file_crc(path: &Path) -> io::Result<u32> {
-    File::open(path).and_then(ki_crc_reader)
+/// 算檔案開頭 `len` 個位元組的 CRC；`u64::MAX` 就是整個檔案。
+type Hasher = fn(&Path, u64) -> io::Result<u32>;
+
+fn file_crc(path: &Path, len: u64) -> io::Result<u32> {
+    File::open(path).and_then(|f| ki_crc_reader(f.take(len)))
 }
 
 /// 逐檔下載、驗證、換上並立刻存該套件的紀錄。
@@ -482,9 +490,14 @@ async fn download<E: PatchEnv>(
             fs::create_dir_all(dir).map_err(io_failure(dir))?;
         }
         let url = file_url(loc, entry);
-        let size = u64::from(entry.size);
-        // gzip 檔的 size 是解壓後大小；難壓縮的資料壓完會比原檔略大
-        let limit = Some(if is_gzip(entry) {
+        let dynamic = entry.file_type == DYNAMIC_WAD;
+        let size = u64::from(if dynamic {
+            entry.header_size
+        } else {
+            entry.size
+        });
+        // gzip 檔（含動態 wad 的檔頭）的 size 是解壓後大小；難壓縮的資料壓完會比原檔略大
+        let limit = Some(if is_gzip(entry) || dynamic {
             size + size / 100 + 1024
         } else {
             size
@@ -529,8 +542,8 @@ async fn download<E: PatchEnv>(
         records.set(entry, record_for(entry, stamp))?;
         // 存不了就留在 dirty，結束時再試；紀錄只是快取，不中斷更新
         let _ = records.save(&entry.package);
-        // gzip 檔收到的是壓縮後位元組，每檔完成時校正成解壓後大小的累計
-        finished += u64::from(entry.size);
+        // gzip 檔收到的是壓縮後位元組，每檔完成時校正成與總數同一種算法的累計
+        finished += entry.download_size();
         done.store(finished, Ordering::Relaxed);
     }
     report(PatchStatus::Downloading {
@@ -613,7 +626,9 @@ impl Records {
 mod tests {
     use super::*;
     use crate::launcher::patch::fetch::tests::gzip;
-    use crate::launcher::patch::list::tests::{PKG_FIELDS, row, schema};
+    use crate::launcher::patch::list::tests::{PKG_FIELDS, dynamic_row, row, schema};
+    use crate::launcher::patch::wad::tests::wad;
+    use crate::launcher::patch::wad::utd_path as wad_utd;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
@@ -645,7 +660,7 @@ mod tests {
         /// 下載這個網址後遊戲被開起來。
         busy_after: Option<String>,
         free: u64,
-        hasher: fn(&Path) -> io::Result<u32>,
+        hasher: Hasher,
         fetched: Mutex<Vec<String>>,
         limits: Mutex<HashMap<String, Option<u64>>>,
     }
@@ -766,7 +781,7 @@ mod tests {
             Ok(self.free)
         }
 
-        fn hasher(&self) -> fn(&Path) -> io::Result<u32> {
+        fn hasher(&self) -> Hasher {
             self.hasher
         }
     }
@@ -885,6 +900,107 @@ mod tests {
         assert_eq!(fs::read(list_copy(dir.path())).unwrap(), env.list());
     }
 
+    /// 伺服器上一個動態 wad：完整內容與檔頭長度。
+    fn dynamic_env(body: &[u8], header_len: usize) -> FakeEnv {
+        let mut env = FakeEnv::new(&[("Base", "Data/m.wad", body)]);
+        let mut list = 1u32.to_le_bytes().to_vec();
+        list.extend(schema("Base", &PKG_FIELDS));
+        let header = (header_len as u32, ki_crc(&body[..header_len]));
+        list.extend(dynamic_row(
+            "Data/m.wad",
+            body.len() as u32,
+            ki_crc(body),
+            header,
+        ));
+        env.set_list(list);
+        env
+    }
+
+    /// 對真實安裝核對動態 wad 的檔頭規則；用 `W101_ROOT` 指定遊戲資料夾，不進 CI。
+    #[test]
+    #[ignore]
+    fn real_dynamic_wads_match_their_header() {
+        let root = PathBuf::from(std::env::var("W101_ROOT").expect("W101_ROOT"));
+        let entries = parse_file_list(&fs::read(list_copy(&root)).unwrap()).unwrap();
+        let mut checked = 0;
+        for e in entries.iter().filter(|e| e.file_type == DYNAMIC_WAD) {
+            let path = root.join(e.local_path());
+            let Some((size, _)) = file_stamp(&path) else {
+                continue;
+            };
+            let (want, len) = e.expected_crc().unwrap();
+            assert_eq!(size, u64::from(e.size), "{}", e.src);
+            assert_eq!(file_crc(&path, len).unwrap(), want, "{}", e.src);
+            checked += 1;
+        }
+        println!("dynamic wads checked: {checked}");
+        assert!(checked > 0);
+    }
+
+    /// 遊戲邊玩邊抓、其餘補零的動態 wad，整檔 CRC 對不上，但檔頭對就是最新。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dynamic_wad_with_a_matching_header_is_up_to_date() {
+        for source in [InstallSource::Official, InstallSource::Steam] {
+            let dir = tempfile::tempdir().unwrap();
+            let inst = install(&dir, source);
+            let env = dynamic_env(b"HEADERbody-bytes", 6);
+            put(
+                dir.path(),
+                "Data/m.wad",
+                &[&b"HEADER"[..], &[0; 10]].concat(),
+            );
+
+            let (result, statuses) = run(&inst, &env).await;
+            assert!(!result.unwrap().downloaded, "{source:?}");
+            assert_eq!(env.fetched(), [LIST_URL]);
+            let entry = &env.entries()[0];
+            let rec = record(dir.path(), entry).unwrap();
+            assert_eq!((rec.crc, rec.size), (entry.crc, entry.size));
+            assert_terminal(&statuses, PatchStatus::UpToDate);
+        }
+    }
+
+    /// 官網版的動態 wad 檔頭變了：只下載檔頭、沿用沒變的元素，紀錄寫清單的整檔 CRC。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_official_dynamic_wad_is_rebuilt_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(&dir, InstallSource::Official);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let new_elements: [(&str, &[u8]); 2] = [("a", b"AAAA"), ("b", b"bbbb")];
+        let (full, header_len) = wad(&new_elements, &[]);
+        let mut env = dynamic_env(&full, header_len);
+        let header_url = format!("{PREFIX}/Data/m.wad.hdr.gz");
+        env.bodies
+            .insert(header_url.clone(), gzip(&full[..header_len]));
+
+        let (result, statuses) = run(&inst, &env).await;
+        assert!(result.unwrap().downloaded);
+        assert_eq!(env.fetched(), [LIST_URL.to_owned(), header_url]);
+        let dest = dir.path().join("Data/m.wad");
+        assert_eq!(fs::read(&dest).unwrap(), wad(&new_elements, &["b"]).0);
+        assert_eq!(fs::read(wad_utd(&dest)).unwrap().len(), 16);
+        let entry = &env.entries()[0];
+        let rec = record(dir.path(), entry).unwrap();
+        assert_eq!((rec.crc, rec.size), (entry.crc, entry.size));
+        assert_terminal(&statuses, PatchStatus::Updated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dynamic_wad_with_a_changed_header_or_size_is_stale() {
+        let changed = [&b"HEADXR"[..], &[0; 10]].concat();
+        for local in [&changed[..], &b"HEADER"[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let inst = install(&dir, InstallSource::Steam);
+            let env = dynamic_env(b"HEADERbody-bytes", 6);
+            put(dir.path(), "Data/m.wad", local);
+
+            let (result, _) = run(&inst, &env).await;
+            assert_eq!(result, Err(PatchFailure::SteamOutdated));
+            assert!(record(dir.path(), &env.entries()[0]).is_none());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn steam_mismatch_is_outdated_and_writes_nothing_but_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -948,19 +1064,19 @@ mod tests {
     }
 
     /// `b.dll` 被別的程式鎖住（ERROR_SHARING_VIOLATION）。
-    fn b_locked(path: &Path) -> io::Result<u32> {
+    fn b_locked(path: &Path, len: u64) -> io::Result<u32> {
         if path.ends_with("b.dll") {
             return Err(io::Error::from_raw_os_error(32));
         }
-        file_crc(path)
+        file_crc(path, len)
     }
 
     /// `b.dll` 讀不了，但不是被鎖住（存取被拒）。
-    fn b_denied(path: &Path) -> io::Result<u32> {
+    fn b_denied(path: &Path, len: u64) -> io::Result<u32> {
         if path.ends_with("b.dll") {
             return Err(io::Error::from_raw_os_error(5));
         }
-        file_crc(path)
+        file_crc(path, len)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -984,7 +1100,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreadable_files_fail_unless_locked_by_a_running_client() {
-        for (hasher, busy) in [(b_locked as fn(&Path) -> _, false), (b_denied, true)] {
+        for (hasher, busy) in [(b_locked as Hasher, false), (b_denied, true)] {
             let dir = tempfile::tempdir().unwrap();
             let inst = install(&dir, InstallSource::Official);
             let mut env = FakeEnv::new(&[("Base", "Bin/b.dll", b"bbb")]);

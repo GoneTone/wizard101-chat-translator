@@ -6,7 +6,7 @@ use crate::launcher::install::InstallSource;
 use crate::logs::log;
 
 /// 清單裡一個檔案的資料列。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileEntry {
     pub package: String,
     pub src: String,
@@ -14,7 +14,15 @@ pub struct FileEntry {
     pub file_type: u32,
     pub size: u32,
     pub crc: u32,
+    /// 動態 wad（FileType 5）檔頭的長度與 CRC；其他型別是 0。
+    pub header_size: u32,
+    pub header_crc: u32,
+    /// 動態 wad 檔頭壓縮後的大小，也就是要下載的位元組數。
+    pub compressed_header_size: u32,
 }
+
+/// 動態 wad：本機只有檔頭與遊戲抓過的元素，其餘補零，整檔 CRC 不會吻合清單。
+pub const DYNAMIC_WAD: u32 = 5;
 
 impl FileEntry {
     /// 本機存放路徑：`tar` 非空用 `tar`，否則 `src`。
@@ -24,6 +32,24 @@ impl FileEntry {
         } else {
             &self.tar
         }
+    }
+
+    /// 下載的位元組數：動態 wad 只下載壓縮過的檔頭（缺資料時以未壓縮大小估）。
+    pub fn download_size(&self) -> u64 {
+        match (self.file_type, self.compressed_header_size) {
+            (DYNAMIC_WAD, 0) => u64::from(self.header_size),
+            (DYNAMIC_WAD, n) => u64::from(n),
+            _ => u64::from(self.size),
+        }
+    }
+
+    /// 檢查要比對的 CRC 與從檔頭算起的長度；動態 wad 只比檔頭，缺檔頭資料回 `None`（一律當過期）。
+    pub fn expected_crc(&self) -> Option<(u32, u64)> {
+        if self.file_type != DYNAMIC_WAD {
+            return Some((self.crc, u64::MAX));
+        }
+        (self.size != 0 && self.header_size != 0 && self.header_crc != 0)
+            .then_some((self.header_crc, u64::from(self.header_size)))
     }
 }
 
@@ -49,6 +75,9 @@ struct Columns {
     file_type: usize,
     size: usize,
     crc: usize,
+    header_size: Option<usize>,
+    header_crc: Option<usize>,
+    compressed_header_size: Option<usize>,
 }
 
 impl Schema {
@@ -70,6 +99,8 @@ impl Schema {
         let (src, tar) = (typed("SrcFileName", STR)?, typed("TarFileName", STR)?);
         let (file_type, size) = (typed("FileType", UINT)?, typed("Size", UINT)?);
         let crc = typed("CRC", UINT)?;
+        let (header_size, header_crc) = (typed("HeaderSize", UINT)?, typed("HeaderCRC", UINT)?);
+        let compressed_header_size = typed("CompressedHeaderSize", UINT)?;
         Ok(match (src, tar, file_type, size, crc) {
             (Some(src), Some(tar), Some(file_type), Some(size), Some(crc)) => Some(Columns {
                 src,
@@ -77,6 +108,9 @@ impl Schema {
                 file_type,
                 size,
                 crc,
+                header_size,
+                header_crc,
+                compressed_header_size,
             }),
             _ => None,
         })
@@ -232,6 +266,11 @@ pub fn parse_file_list(bytes: &[u8]) -> Result<Vec<FileEntry>, String> {
                     file_type: take(cols.file_type).uint(),
                     size: take(cols.size).uint(),
                     crc: take(cols.crc).uint(),
+                    header_size: cols.header_size.map_or(0, |i| take(i).uint()),
+                    header_crc: cols.header_crc.map_or(0, |i| take(i).uint()),
+                    compressed_header_size: cols
+                        .compressed_header_size
+                        .map_or(0, |i| take(i).uint()),
                 };
                 check_entry(&entry)?;
                 out.push(entry);
@@ -338,6 +377,46 @@ pub(crate) mod tests {
         record(2, &b)
     }
 
+    /// 動態 wad 的資料列：帶檔頭長度與檔頭 CRC。
+    pub(crate) fn dynamic_row(src: &str, size: u32, crc: u32, header: (u32, u32)) -> Vec<u8> {
+        let mut b = Vec::new();
+        s(&mut b, src);
+        s(&mut b, "");
+        for n in [DYNAMIC_WAD, size, header.0, 0, crc, header.1] {
+            b.extend(n.to_le_bytes());
+        }
+        record(2, &b)
+    }
+
+    #[test]
+    fn dynamic_wads_are_checked_by_their_header() {
+        let mut f = 1u32.to_le_bytes().to_vec();
+        f.extend(schema("Mob", &PKG_FIELDS));
+        f.extend(dynamic_row("Data/m.wad", 100, 7, (10, 9)));
+        f.extend(row("Data/n.wad", "", 3, 100, 7));
+        let got = parse_file_list(&f).unwrap();
+        assert_eq!((got[0].header_size, got[0].header_crc), (10, 9));
+        assert_eq!(got[0].expected_crc(), Some((9, 10)));
+        assert_eq!(got[1].expected_crc(), Some((7, u64::MAX)));
+        // 檔頭資料缺任一項就無從比對，官方也當成要更新
+        for missing in [
+            FileEntry {
+                size: 0,
+                ..got[0].clone()
+            },
+            FileEntry {
+                header_size: 0,
+                ..got[0].clone()
+            },
+            FileEntry {
+                header_crc: 0,
+                ..got[0].clone()
+            },
+        ] {
+            assert_eq!(missing.expected_crc(), None);
+        }
+    }
+
     fn sample() -> Vec<u8> {
         let mut f = 3u32.to_le_bytes().to_vec();
         f.extend(schema("Base", &PKG_FIELDS));
@@ -358,6 +437,7 @@ pub(crate) mod tests {
             file_type: 3,
             size: 1,
             crc: 1,
+            ..FileEntry::default()
         }
     }
 
@@ -374,6 +454,7 @@ pub(crate) mod tests {
                 file_type: 3,
                 size: 10,
                 crc: 0xAABB_CCDD,
+                ..FileEntry::default()
             }
         );
         assert_eq!(got[0].local_path(), "Bin/a.dll");

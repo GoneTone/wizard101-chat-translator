@@ -157,6 +157,7 @@ mod tests {
             file_type: 0,
             size,
             crc,
+            ..FileEntry::default()
         }
     }
 

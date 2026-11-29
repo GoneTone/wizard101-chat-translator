@@ -1,6 +1,6 @@
 //! 由清單位置與檔案資料列組出單一檔案的下載網址。
 
-use super::list::FileEntry;
+use super::list::{DYNAMIC_WAD, FileEntry};
 use super::server::ListLocation;
 
 /// FileType 4 的檔案在伺服器上以 gzip 壓縮存放。
@@ -11,15 +11,20 @@ pub fn is_gzip(entry: &FileEntry) -> bool {
     entry.file_type == GZIP_FILE_TYPE
 }
 
-/// 檔案的下載網址：`prefix/src`，gzip 檔加 `.gz`，最後接 `suffix`。
+/// 檔案的下載網址：`prefix/src`，gzip 檔加 `.gz`，最後接 `suffix`；動態 wad 只下載檔頭（`.wad` 換成 `.wad.hdr.gz`）。
 pub fn file_url(loc: &ListLocation, entry: &FileEntry) -> String {
     let gz = if is_gzip(entry) { ".gz" } else { "" };
-    format!(
+    let url = format!(
         "{}/{}{gz}{}",
         loc.prefix,
         entry.src.replace('\\', "/"),
         loc.suffix
-    )
+    );
+    if entry.file_type == DYNAMIC_WAD {
+        url.replace(".wad", ".wad.hdr.gz")
+    } else {
+        url
+    }
 }
 
 #[cfg(test)]
@@ -45,6 +50,7 @@ mod tests {
             file_type,
             size: 0,
             crc: 0,
+            ..FileEntry::default()
         }
     }
 
@@ -61,6 +67,14 @@ mod tests {
         );
         assert!(is_gzip(&entry("x", 4)));
         assert!(!is_gzip(&entry("x", 5)));
+    }
+
+    #[test]
+    fn dynamic_wads_fetch_only_their_header() {
+        assert_eq!(
+            file_url(&loc(), &entry(r"Data\GameData\x.wad", 5)),
+            "http://host/pre/Data/GameData/x.wad.hdr.gz?q=1"
+        );
     }
 
     /// `src` 的反斜線換成斜線。
