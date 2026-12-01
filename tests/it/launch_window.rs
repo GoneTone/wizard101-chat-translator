@@ -26,6 +26,7 @@ use wizard101_chat_translator::ui::settings::launch_list::LaunchList;
 use wizard101_chat_translator::ui::settings::launch_window::{self, LaunchAction};
 use wizard101_chat_translator::ui::settings::patch_card::{PatchBoard, install_name, status_text};
 use wizard101_chat_translator::ui::settings::theme;
+use wizard101_chat_translator::ui::settings::widgets::card_label;
 use wizard101_chat_translator::ui::settings_host::WindowOps;
 
 fn account(id: &str, name: &str) -> Account {
@@ -101,6 +102,12 @@ fn window(
     window_sized(theme::LAUNCH_SIZE, accounts, selection, running)
 }
 
+/// 〔啟動〕有幾顆；進行中與已啟動的列以狀態取代按鈕。
+fn launch_buttons(h: &Harness<Window>) -> usize {
+    h.query_all_by_role_and_label(Role::Button, &tr("button.launch"))
+        .count()
+}
+
 /// 由上往下數第 `index` 顆〔啟動〕是否停用。
 fn launch_disabled(h: &Harness<Window>, index: usize) -> bool {
     let label = tr("button.launch");
@@ -147,7 +154,7 @@ fn a_row_button_launches_only_that_account() {
     click_nth(&mut h, &tr("button.launch"), 0);
     assert_eq!(h.state().actions, [LaunchAction::Launch(ids(&["a"]))]);
     h.get_by_label(&tr("launch.logging_in"));
-    assert!(launch_disabled(&h, 0), "a second press must not relaunch");
+    assert_eq!(launch_buttons(&h), 2, "a second press must not relaunch");
     let alice = h.get_by_role_and_label(Role::CheckBox, "Alice");
     assert!(alice.accesskit_node().is_disabled());
     h.get_by_role_and_label(Role::Button, &open_count(1));
@@ -206,6 +213,35 @@ fn a_rejected_login_shows_only_the_server_text() {
     h.get_by_label(raw);
 }
 
+#[test]
+fn a_launched_row_shows_its_status_in_place_of_the_button() {
+    let mut h = window(three(), &[], &[]);
+    h.state_mut().list.set_status("a", LaunchStatus::Opened);
+    run(&mut h);
+    let alice = h.get_by_role_and_label(Role::CheckBox, "Alice").rect();
+    let status = h.get_by_label(&tr("launch.opened")).rect();
+    assert!(status.top() < alice.bottom() && alice.top() < status.bottom());
+    assert_eq!(launch_buttons(&h), 2);
+}
+
+#[test]
+fn a_long_failure_wraps_inside_its_card_and_keeps_the_retry_button() {
+    let mut h = window(three(), &["a"], &[]);
+    let raw = "The server could not complete the sign-in because the account is temporarily locked; try again in a few minutes";
+    h.state_mut().list.set_status("a", rejected(raw));
+    run(&mut h);
+    let card = h
+        .get_by_role_and_label(
+            Role::Group,
+            &card_label("Alice", &[tr("accounts.kind_official")]),
+        )
+        .rect();
+    let text = h.get_by_label(raw).rect();
+    assert!(card.contains_rect(text), "{text:?} inside {card:?}");
+    assert!(text.height() > 20.0, "wraps onto several lines: {text:?}");
+    assert_eq!(launch_buttons(&h), 3);
+}
+
 fn patch(h: &mut Harness<Window>, source: InstallSource, status: Option<PatchStatus>) {
     h.state_mut().patch.apply(source, status, Instant::now());
     run(h);
@@ -229,8 +265,8 @@ fn patch_card_shows_progress_and_waiting_rows() {
     h.get_by_label(&status_text(&downloading, None).0);
     let waiting = h.query_all_by_label(&tr("launch.waiting_update")).count();
     assert_eq!(waiting, 2);
-    assert!(launch_disabled(&h, 0) && launch_disabled(&h, 1));
-    assert!(!launch_disabled(&h, 2), "Carol is not waiting");
+    assert_eq!(launch_buttons(&h), 1, "waiting rows show progress instead");
+    assert!(!launch_disabled(&h, 0), "Carol is not waiting");
 }
 
 #[test]

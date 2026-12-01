@@ -12,8 +12,9 @@ use super::service_draft::{ServiceDraft, id_of, local_model_gone};
 use super::service_form::{FormResponse, ServiceForm};
 use super::theme;
 use super::widgets::{
-    callout, card, collapsible, combo_box, danger_secondary_button, dashed_button, focus_ring,
-    full_text_tip, list_card, name_by_row, primary_button, required_setting_row, secondary_button,
+    CardHint, callout, card, collapsible, combo_box, danger_secondary_button, dashed_button,
+    focus_ring, full_text_tip, list_card, name_by_row, primary_button, required_setting_row,
+    secondary_button,
 };
 use super::window::SaveError;
 use crate::config::py::py_bool;
@@ -235,7 +236,7 @@ impl ServicePane {
             |ui| provider_icon(ui, str_field(service, "provider"), 32.0),
             str_field(service, "name"),
             &badges,
-            &describe(service, &model_label(service, snapshot)),
+            CardHint::Plain(&describe(service, &model_label(service, snapshot))),
             |ui| {
                 let edit = secondary_button(ui, &t("button.edit", &[])).clicked();
                 let delete = ui

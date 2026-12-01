@@ -12,8 +12,8 @@ use super::glossary_merge::MergeDialog;
 use super::provider_picker::{CardIcon, choice_cards};
 use super::theme::{self, icon};
 use super::widgets::{
-    callout, card, danger_secondary_button, dashed_button, footer_bar, list_card, optional_combo,
-    secondary_button, setting_row,
+    CardHint, callout, card, danger_secondary_button, dashed_button, footer_bar, list_card,
+    optional_combo, secondary_button, setting_row,
 };
 use super::window::SaveError;
 use crate::config::glossaries::StoredGlossary;
@@ -431,7 +431,7 @@ impl GlossaryPane {
             |_| {},
             &glossary.name,
             &badges,
-            &summary(glossary),
+            CardHint::Plain(&summary(glossary)),
             |ui| {
                 (
                     secondary_button(ui, &t("button.edit", &[])).clicked(),

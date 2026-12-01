@@ -1,14 +1,17 @@
 //! 啟動遊戲帳號視窗的畫面：上方「全選」、中間可捲動的區域（各安裝的更新狀態卡與帳號列：勾選、標記、單獨〔啟動〕與進度），底部自動關窗選項與批次啟動。
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Checkbox, Color32, Frame, Id, Margin, Panel, Ui, WidgetInfo};
+use eframe::egui::{
+    Checkbox, Color32, FontId, Frame, Id, Label, Margin, Panel, RichText, Sense, Spinner, Ui,
+    WidgetInfo, vec2,
+};
 
 use super::launch_list::{LaunchList, SelectAll};
 use super::patch_card::{PatchBoard, board_card};
 use super::release_card::{FOOTER_MARGIN, HEADER_MARGIN, LIST_PADDING};
-use super::theme;
+use super::theme::{self, icon};
 use super::widgets::{
-    hint, list_card, primary_button, right_aligned, scroll_page, secondary_button,
+    CardHint, glyph, hint, list_card, primary_button, right_aligned, scroll_page, secondary_button,
 };
 use crate::i18n::t;
 use crate::launcher::install::InstallSource;
@@ -93,10 +96,21 @@ pub(crate) fn status_color(status: &LaunchStatus) -> Color32 {
     }
 }
 
-/// 帳號卡片下方的啟動進度；貼近上面那張卡片，才看得出是誰的。
-pub(super) fn status_line(ui: &mut Ui, status: &LaunchStatus) {
-    ui.add_space(4.0 - ui.spacing().item_spacing.y);
-    hint(ui, &status_text(status), status_color(status));
+/// 帳號卡片右側取代〔啟動〕的進度：進行中轉圈、已啟動打勾，後接文字。
+fn status_badge(ui: &mut Ui, status: &LaunchStatus) {
+    let font = FontId::proportional(theme::HINT_SIZE);
+    let color = status_color(status);
+    ui.spacing_mut().item_spacing.x = 6.0;
+    if status.in_progress() {
+        // 不用 `ui.add(Spinner)`：它會多一個進度節點，旁邊的文字已經說明狀態
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        Spinner::new().color(theme::ACCENT).paint_at(ui, rect);
+    } else if matches!(status, LaunchStatus::Opened) {
+        glyph(ui, icon::SUCCESS, 12.0, color, &font);
+    }
+    ui.add(Label::new(
+        RichText::new(status_text(status)).font(font).color(color),
+    ));
 }
 
 /// 帳號類型的顯示名稱。
@@ -183,6 +197,16 @@ fn row(ui: &mut Ui, list: &mut LaunchList, account: &Account, actions: &mut Vec<
     let enabled = list.checkable(account);
     let mut on = list.is_checked(&account.id);
     let mut toggled = false;
+    let status = list.status(&account.id).cloned();
+    // 失敗要能重按〔啟動〕，原文放名稱下方；其餘狀態取代按鈕
+    let (failure, badge) = match &status {
+        Some(s @ LaunchStatus::Failed(_)) => (Some((status_text(s), status_color(s))), None),
+        other => (None, other.as_ref()),
+    };
+    let note = match &failure {
+        Some((text, color)) => CardHint::Wrapped(text, *color),
+        None => CardHint::Plain(""),
+    };
     let leading = |ui: &mut Ui| {
         let response = ui.add_enabled(enabled, Checkbox::without_text(&mut on));
         // 名稱畫在卡片的名稱列，勾選框自己沒有字，無障礙名稱要另外給
@@ -195,16 +219,18 @@ fn row(ui: &mut Ui, list: &mut LaunchList, account: &Account, actions: &mut Vec<
         leading,
         &account.name,
         &account_badges(account, running),
-        "",
-        |ui| {
-            ui.add_enabled_ui(enabled, |ui| secondary_button(ui, &t("button.launch", &[])))
+        note,
+        |ui| match badge {
+            Some(status) => {
+                status_badge(ui, status);
+                false
+            }
+            None => ui
+                .add_enabled_ui(enabled, |ui| secondary_button(ui, &t("button.launch", &[])))
                 .inner
-                .clicked()
+                .clicked(),
         },
     );
-    if let Some(status) = list.status(&account.id) {
-        status_line(ui, status);
-    }
     if toggled && list.set_checked(&account.id, on) {
         actions.push(selection_changed(list));
     }

@@ -13,8 +13,8 @@ use super::env::{Round, SettingsEnv, SettingsEvent};
 use super::launch_window::account_badges;
 use super::theme;
 use super::widgets::{
-    card, danger_secondary_button, dashed_button, hint, list_card, secondary_button, setting_row,
-    setting_row_with, toggle,
+    CardHint, card, danger_secondary_button, dashed_button, hint, list_card, secondary_button,
+    setting_row, setting_row_with, toggle,
 };
 use crate::config::Config;
 use crate::config::services::new_id;
@@ -284,7 +284,7 @@ impl AccountsPane {
             |_| {},
             &account.name,
             &account_badges(account, running),
-            "",
+            CardHint::Plain(""),
             |ui| {
                 let edit = secondary_button(ui, &t("button.edit", &[])).clicked();
                 let delete = danger_secondary_button(ui, &t("button.delete", &[])).clicked();
