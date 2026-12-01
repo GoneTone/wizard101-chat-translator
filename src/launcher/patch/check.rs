@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::time::MissedTickBehavior;
@@ -541,56 +541,195 @@ struct Scanned {
     locked: Vec<(String, PatchFailure)>,
 }
 
+/// 第一輪同時開檔的執行緒數：冷快取時每次開檔都要等很久，平行才不會一個個排隊。
+const SCAN_THREADS: usize = 8;
+
+/// 跨執行緒累計的比對進度，至多每 `REPORT_INTERVAL` 回報一次。
+struct Progress<'a> {
+    done: AtomicU64,
+    total: u64,
+    last: Mutex<Instant>,
+    report: &'a (dyn Fn(PatchStatus) + Sync),
+}
+
+impl Progress<'_> {
+    fn advance(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.last.try_lock()
+            && last.elapsed() >= REPORT_INTERVAL
+        {
+            *last = Instant::now();
+            // 拿到鎖後才讀，回報的數字才不會倒退
+            let done = self.done.load(Ordering::Relaxed);
+            (self.report)(PatchStatus::Checking {
+                done,
+                total: self.total,
+            });
+        }
+    }
+}
+
+/// 第一輪各執行緒累計花在讀紀錄檔與讀檔案資訊的時間（微秒），寫進 log 找瓶頸。
+#[derive(Default)]
+struct ScanTiming {
+    records_us: AtomicU64,
+    stat_us: AtomicU64,
+}
+
+impl ScanTiming {
+    fn add(counter: &AtomicU64, since: Instant) {
+        counter.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// 一個套件第一輪的結果：新讀進來的紀錄（已載入過就是 `None`），與紀錄不符、要重算 CRC 的檔案（索引與檔案資訊）。
+struct PackageScan<'a> {
+    package: &'a str,
+    loaded: Option<PackageRecords>,
+    unsure: Vec<(usize, Option<(u64, u64)>)>,
+}
+
 /// 逐檔比對紀錄、必要時重算 CRC；被鎖住的檔案不改紀錄、留給呼叫端判斷。
+///
+/// 第一輪以套件為單位平行讀紀錄與檔案資訊，紀錄不符的再依清單順序逐一重算 CRC。
 fn scan_files(
     root: &Path,
     selected: &[FileEntry],
     records: &mut Records,
-    report: &dyn Fn(PatchStatus),
+    report: &(dyn Fn(PatchStatus) + Sync),
     hash: Hasher,
 ) -> Result<Scanned, PatchFailure> {
     let started = Instant::now();
     let total = selected.len() as u64;
-    let mut last_report = Instant::now();
     report(PatchStatus::Checking { done: 0, total });
-    let (mut hashed, mut stale, mut locked) = (0usize, Vec::new(), Vec::new());
+    let progress = Progress {
+        done: AtomicU64::new(0),
+        total,
+        last: Mutex::new(Instant::now()),
+        report,
+    };
+    let timing = ScanTiming::default();
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut group_of: HashMap<&str, usize> = HashMap::new();
     for (i, entry) in selected.iter().enumerate() {
+        let g = *group_of.entry(&entry.package).or_insert_with(|| {
+            groups.push((&entry.package, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(i);
+    }
+    let threads = SCAN_THREADS.min(groups.len());
+    let next = AtomicUsize::new(0);
+    let shared: &Records = records;
+    let scans: Vec<Result<PackageScan, PatchFailure>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = Vec::new();
+                    while let Some((package, indices)) =
+                        groups.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let scan = scan_package(
+                            root, shared, package, indices, selected, &timing, &progress,
+                        );
+                        out.push(scan);
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut unsure = Vec::new();
+    for scan in scans {
+        let scan = scan?;
+        if let Some(loaded) = scan.loaded {
+            records.loaded.insert(scan.package.to_string(), loaded);
+        }
+        unsure.extend(scan.unsure);
+    }
+    unsure.sort_unstable_by_key(|(i, _)| *i);
+    let first_pass = started.elapsed();
+    let (mut hashed, mut stale, mut locked) = (0usize, Vec::new(), Vec::new());
+    for (i, stamp) in unsure {
+        let entry = &selected[i];
         let dest = root.join(entry.local_path());
-        let stamp = file_stamp(&dest);
-        if !is_fresh(records.get(entry)?, entry, stamp) {
-            match (stamp, entry.expected_crc()) {
-                (Some(stamp), Some((want, len))) if stamp.0 == u64::from(entry.size) => {
-                    hashed += 1;
-                    match hash(&dest, len) {
-                        Ok(crc) if crc == want => {
-                            records.set(entry, record_for(entry, stamp))?;
-                        }
-                        Ok(_) => stale.push(entry.clone()),
-                        Err(e) if is_locked(&e) => {
-                            locked.push((entry.src.clone(), io_failure(&dest)(e)));
-                        }
-                        Err(e) => {
-                            log(format!("[patch] cannot read {}: {e}", dest.display()));
-                            return Err(io_failure(&dest)(e));
-                        }
+        match (stamp, entry.expected_crc()) {
+            (Some(stamp), Some((want, len))) if stamp.0 == u64::from(entry.size) => {
+                hashed += 1;
+                match hash(&dest, len) {
+                    Ok(crc) if crc == want => {
+                        records.set(entry, record_for(entry, stamp))?;
+                    }
+                    Ok(_) => stale.push(entry.clone()),
+                    Err(e) if is_locked(&e) => {
+                        locked.push((entry.src.clone(), io_failure(&dest)(e)));
+                    }
+                    Err(e) => {
+                        log(format!("[patch] cannot read {}: {e}", dest.display()));
+                        return Err(io_failure(&dest)(e));
                     }
                 }
-                _ => stale.push(entry.clone()),
             }
+            _ => stale.push(entry.clone()),
         }
-        let done = i as u64 + 1;
-        if done == total || last_report.elapsed() >= REPORT_INTERVAL {
-            last_report = Instant::now();
-            report(PatchStatus::Checking { done, total });
-        }
+        progress.advance();
     }
+    report(PatchStatus::Checking { done: total, total });
     log(format!(
-        "[patch] checked {total} file(s): hashed={hashed} stale={} locked={} elapsed={}ms",
+        "[patch] checked {total} file(s) in {} package(s): hashed={hashed} stale={} locked={} \
+         elapsed={}ms first_pass={}ms records_read={}ms stat={}ms threads={threads}",
+        groups.len(),
         stale.len(),
         locked.len(),
-        started.elapsed().as_millis()
+        started.elapsed().as_millis(),
+        first_pass.as_millis(),
+        timing.records_us.load(Ordering::Relaxed) / 1000,
+        timing.stat_us.load(Ordering::Relaxed) / 1000,
     ));
     Ok(Scanned { stale, locked })
+}
+
+/// 第一輪的一個套件：讀它的紀錄（已載入過就沿用）與各檔的大小、修改時間，吻合的直接算完成。
+fn scan_package<'a>(
+    root: &Path,
+    records: &Records,
+    package: &'a str,
+    indices: &[usize],
+    selected: &[FileEntry],
+    timing: &ScanTiming,
+    progress: &Progress,
+) -> Result<PackageScan<'a>, PatchFailure> {
+    let since = Instant::now();
+    let loaded = match records.loaded.get(package) {
+        Some(_) => None,
+        None => Some(load_records(root, package)?),
+    };
+    ScanTiming::add(&timing.records_us, since);
+    let recs = loaded
+        .as_ref()
+        .or_else(|| records.loaded.get(package))
+        .expect("loaded above or before");
+    let mut unsure = Vec::new();
+    for &i in indices {
+        let entry = &selected[i];
+        let since = Instant::now();
+        let stamp = file_stamp(&root.join(entry.local_path()));
+        ScanTiming::add(&timing.stat_us, since);
+        if is_fresh(recs.get(entry), entry, stamp) {
+            progress.advance();
+        } else {
+            unsure.push((i, stamp));
+        }
+    }
+    Ok(PackageScan {
+        package,
+        loaded,
+        unsure,
+    })
 }
 
 /// 檔案被別的程式以不共用方式開著或鎖住區段。
@@ -727,6 +866,16 @@ async fn download<E: PatchEnv>(
     Ok(())
 }
 
+/// 讀一個套件的檢查紀錄；讀不了要記 log。
+fn load_records(root: &Path, package: &str) -> Result<PackageRecords, PatchFailure> {
+    PackageRecords::load(root, package).map_err(|e| {
+        log(format!(
+            "[patch] cannot read check records: package={package} error={e}"
+        ));
+        io_failure(&record_path(root, package))(e)
+    })
+}
+
 /// 依套件懶載入的檢查紀錄，記住哪些套件改過還沒存。
 struct Records {
     root: PathBuf,
@@ -745,19 +894,10 @@ impl Records {
 
     fn package(&mut self, package: &str) -> Result<&mut PackageRecords, PatchFailure> {
         if !self.loaded.contains_key(package) {
-            let recs = PackageRecords::load(&self.root, package).map_err(|e| {
-                log(format!(
-                    "[patch] cannot read check records: package={package} error={e}"
-                ));
-                io_failure(&record_path(&self.root, package))(e)
-            })?;
+            let recs = load_records(&self.root, package)?;
             self.loaded.insert(package.to_string(), recs);
         }
         Ok(self.loaded.get_mut(package).expect("just inserted"))
-    }
-
-    fn get(&mut self, entry: &FileEntry) -> Result<Option<&CacheRecord>, PatchFailure> {
-        Ok(self.package(&entry.package)?.get(entry))
     }
 
     fn set(&mut self, entry: &FileEntry, record: CacheRecord) -> Result<(), PatchFailure> {
@@ -1060,6 +1200,67 @@ mod tests {
     }
 
     fn assert_send<T: Send>(_: T) {}
+
+    /// 第一輪平行跨多個套件：不符的依清單順序回報、重算吻合的寫回紀錄、進度停在總數且不倒退。
+    #[test]
+    fn parallel_scan_keeps_list_order_and_records_hashed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<(String, String)> = (0..24)
+            .map(|j| (format!("P{}", j / 2), format!("Data/f{j}.dat")))
+            .collect();
+        let files: Vec<(&str, &str, &[u8])> = names
+            .iter()
+            .map(|(p, f)| (p.as_str(), f.as_str(), b"good".as_slice()))
+            .collect();
+        let entries = parse_file_list(&list_bytes(&files)).unwrap();
+        for (j, e) in entries.iter().enumerate() {
+            match j % 4 {
+                0 => {
+                    put(root, &e.src, b"good");
+                    mark_fresh(root, e);
+                }
+                1 => _ = put(root, &e.src, b"bad!"),
+                2 => _ = put(root, &e.src, b"good"),
+                _ => {}
+            }
+        }
+        let statuses = Mutex::new(Vec::new());
+        let mut records = Records::new(root);
+        let scanned = scan_files(
+            root,
+            &entries,
+            &mut records,
+            &|s| statuses.lock().unwrap().push(s),
+            file_crc,
+        )
+        .unwrap();
+        records.save_dirty().unwrap();
+
+        let stale: Vec<&str> = scanned.stale.iter().map(|e| e.src.as_str()).collect();
+        let expected: Vec<&str> = entries
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| j % 4 == 1 || j % 4 == 3)
+            .map(|(_, e)| e.src.as_str())
+            .collect();
+        assert_eq!(stale, expected);
+        assert!(scanned.locked.is_empty());
+        for (j, e) in entries.iter().enumerate() {
+            assert_eq!(record(root, e).is_some(), j % 4 == 0 || j % 4 == 2, "{j}");
+        }
+        let dones: Vec<u64> = statuses
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(|s| match s {
+                PatchStatus::Checking { done, total: 24 } => *done,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(dones.is_sorted(), "{dones:?}");
+        assert_eq!(dones.last(), Some(&24));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fresh_install_reports_up_to_date_without_fetching_files() {
