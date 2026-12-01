@@ -549,7 +549,15 @@ pub fn card_label(name: &str, badges: &[String]) -> String {
     }
 }
 
-/// 清單卡片（服務、術語表、帳號）：`leading` 畫前置圖示，接著是名稱列（名稱後接 `badges`）與一行說明 `hint`（空字串就不留那一行），`buttons` 加入的按鈕靠右；整張以 `card_label` 為群組名。
+/// 清單卡片名稱列下方的那一行。
+pub(super) enum CardHint<'a> {
+    /// 說明色、太長截斷；空字串就不留那一行。
+    Plain(&'a str),
+    /// 指定顏色、太長換行，例如伺服器回的錯誤原文。
+    Wrapped(&'a str, Color32),
+}
+
+/// 清單卡片（服務、術語表、帳號）：`leading` 畫前置圖示，接著是名稱列（名稱後接 `badges`）與 `hint`，`buttons` 加入的按鈕靠右；整張以 `card_label` 為群組名。
 ///
 /// `buttons_id` 是右側按鈕列量寬度用的 Id，每張卡片要不同。
 pub(super) fn list_card<R>(
@@ -558,7 +566,7 @@ pub(super) fn list_card<R>(
     leading: impl FnOnce(&mut Ui),
     name: &str,
     badges: &[String],
-    hint: &str,
+    hint: CardHint,
     buttons: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     card(ui, |ui| {
@@ -576,7 +584,15 @@ pub(super) fn list_card<R>(
                     )
                 });
                 let name_h = name_h.max(pill_h + 2.0);
-                let hint_h = if hint.is_empty() { 0.0 } else { 3.0 + hint_h };
+                // 換行的行數要排過才知道，先用上一幀量到的高度
+                let wrapped_id = buttons_id.with("wrapped_hint");
+                let hint_h = match hint {
+                    CardHint::Plain("") => 0.0,
+                    CardHint::Plain(_) => 3.0 + hint_h,
+                    CardHint::Wrapped(..) => {
+                        3.0 + ui.data(|d| d.get_temp(wrapped_id)).unwrap_or(hint_h)
+                    }
+                };
                 let column_h = name_h + hint_h;
                 let size = vec2(ui.available_width(), column_h.max(theme::CONTROL_HEIGHT));
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
@@ -595,15 +611,26 @@ pub(super) fn list_card<R>(
                     text.spacing_mut().item_spacing.y = 3.0;
                     text.add_space((size.y - column_h) / 2.0);
                     name_line(&mut text, name, badges, name_font, name_h);
-                    if !hint.is_empty() {
-                        text.add(
-                            Label::new(
-                                RichText::new(hint)
-                                    .font(hint_font)
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        );
+                    match hint {
+                        CardHint::Plain("") => {}
+                        CardHint::Plain(hint) => {
+                            text.add(
+                                Label::new(
+                                    RichText::new(hint)
+                                        .font(hint_font)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        CardHint::Wrapped(hint, color) => {
+                            let label = RichText::new(hint).font(hint_font).color(color);
+                            let used = text.add(Label::new(label).wrap()).rect.height();
+                            if (used + 3.0 - hint_h).abs() > 0.5 {
+                                ui.data_mut(|d| d.insert_temp(wrapped_id, used));
+                                crate::ui::relayout(ui.ctx(), "list card hint rewrapped");
+                            }
+                        }
                     }
                     right_aligned(ui, buttons_id, |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
