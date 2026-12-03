@@ -19,7 +19,7 @@ use wizard101_chat_translator::game::memory::{FakeMemory, MemError, MemOp, Proce
 use wizard101_chat_translator::game::process::{
     client_size, client_to_screen, install_path_of, install_root, window_exists, window_pid,
 };
-use wizard101_chat_translator::reader::chat_tabs::TabState;
+use wizard101_chat_translator::reader::chat_tabs::{LABEL_OFFSET, TabState};
 use wizard101_chat_translator::reader::hook::add_line::SLOTS;
 use wizard101_chat_translator::reader::hook::cave::{ARENA_SIZE, MODULE, STUB_EXIT_WAIT};
 use wizard101_chat_translator::reader::hook::state as hook_state;
@@ -1445,6 +1445,66 @@ fn tab_state_is_none_without_a_chatbox() {
 }
 
 #[test]
+fn missing_chatbox_is_not_a_tab_mismatch() {
+    let g = Game::new();
+    g.set_chatbox(None);
+    let mut r = g.connected(320);
+    assert_eq!(r.tab_state(), None);
+    assert!(r.anchored());
+    assert_eq!(r.read_new().unwrap(), vec![]);
+}
+
+/// 觸發分頁按鈕不相容，回傳 read_new 的訊息；斷言 hook 已拆、log 有記。
+fn tab_mismatch(g: &Game, slot: u32) -> String {
+    let mut r = g.connected(slot);
+    let before = g.mem.ops().len();
+    assert_eq!(r.tab_state(), None);
+    assert!(!r.anchored());
+    assert_eq!(g.mem.ops()[before..], g.restore_ops(true)[..]);
+    assert_eq!(
+        logged(slot, "[reader] chat tab layout does not fit this game build").len(),
+        1
+    );
+    let err = r.read_new().unwrap_err();
+    let GameNotRunning::VersionMismatch(msg) = err else {
+        panic!("{err:?}");
+    };
+    assert!(msg.contains("does not fit this game build"), "{msg}");
+    msg
+}
+
+#[test]
+fn bad_tab_label_header_is_a_version_mismatch() {
+    let g = tab_game(&[("MainFilterButton", "主要的")], 0);
+    g.mem
+        .set_bytes(BUTTONS + LABEL_OFFSET + 0x18, &3u64.to_le_bytes());
+    let msg = tab_mismatch(&g, 321);
+    assert!(msg.contains("MainFilterButton"), "{msg}");
+}
+
+#[test]
+fn chatbox_without_tab_buttons_is_a_version_mismatch() {
+    let g = Game::new();
+    let msg = tab_mismatch(&g, 322);
+    assert!(msg.contains("no chat tab buttons"), "{msg}");
+}
+
+#[test]
+fn tab_mismatch_is_not_rehooked_on_the_same_process() {
+    let g = Game::new();
+    let mut r = g.connected(323);
+    assert_eq!(r.tab_state(), None);
+    let ops = g.mem.ops().len();
+    for _ in 0..2 {
+        assert!(matches!(
+            r.read_new(),
+            Err(GameNotRunning::VersionMismatch(_))
+        ));
+    }
+    assert_eq!(g.mem.ops().len(), ops);
+}
+
+#[test]
 fn missing_chatbox_is_rechecked_by_tab_polls_after_the_window() {
     let g = Game::new();
     g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
@@ -1452,7 +1512,7 @@ fn missing_chatbox_is_rechecked_by_tab_polls_after_the_window() {
     let mut r = g.connected(308);
     assert_eq!(r.tab_state(), None);
     let scans = g.spy.read_count(EXPORT);
-    g.set_chatbox(Some(BOX));
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
     assert_eq!(r.tab_state(), None);
     assert_eq!(
         g.spy.read_count(EXPORT),
@@ -1490,7 +1550,7 @@ fn a_chat_line_still_refinds_the_chatbox_inside_the_window() {
     g.set_chatbox(None);
     let mut r = g.connected(310);
     assert_eq!(r.tab_state(), None);
-    g.set_chatbox(Some(BOX));
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
     g.put(1, &say("Amy", "hi"), 0, BOX);
     assert_eq!(texts(&mut r), [(vec![0], "[Amy] hi".to_owned())]);
     assert!(r.tab_state().is_some(), "a found chatbox clears the window");
@@ -1530,8 +1590,10 @@ fn tab_buttons_are_refound_after_the_chatbox_moves() {
 }
 
 #[test]
-fn no_visible_tab_buttons_are_not_rescanned_every_poll() {
+fn hidden_tab_buttons_pass_the_label_check() {
     let g = Game::new();
+    let all_hidden: Vec<(&str, bool)> = TAB_BUTTONS.iter().map(|&n| (n, true)).collect();
+    put_buttons(&g, &[], &all_hidden);
     g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     let mut r = g.connected(306);
     let empty = Some(TabState {
@@ -1542,6 +1604,7 @@ fn no_visible_tab_buttons_are_not_rescanned_every_poll() {
     let scans = g.spy.read_count(EXPORT);
     assert_eq!(r.tab_state(), empty);
     assert_eq!(g.spy.read_count(EXPORT), scans);
+    assert!(r.anchored());
 }
 
 #[test]

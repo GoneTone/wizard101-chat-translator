@@ -59,6 +59,30 @@ fn read_label(mem: &dyn ProcessMemory, addr: u64) -> Result<String, MemError> {
     Ok(decode_utf16le(&raw))
 }
 
+/// 各按鈕文字的 `std::wstring` 標頭是否結構合法；回第一顆不合法的說明，全部合法回 None。
+///
+/// 只看標頭不看內容：空字串與隱藏分頁的 `<string;...>` 都合法，偏移錯了才會讀到不可能的 size／capacity。
+pub fn label_header_mismatch(
+    mem: &dyn ProcessMemory,
+    buttons: &[(i32, Window)],
+) -> Result<Option<String>, MemError> {
+    for &(tab, button) in buttons {
+        let head = mem.read(button.addr.wrapping_add(LABEL_OFFSET + 0x10), 0x10)?;
+        let size = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+        let capacity = u64::from_le_bytes(head[8..].try_into().expect("8 bytes"));
+        if !(SSO_CAPACITY - 1..=MAX_LABEL_CHARS).contains(&capacity) || size > capacity {
+            let name = TAB_BUTTONS
+                .iter()
+                .find(|&&(_, id)| id == tab)
+                .map_or("?", |&(name, _)| name);
+            return Ok(Some(format!(
+                "{name} label at +{LABEL_OFFSET:#x} has size={size} capacity={capacity}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn is_tab_id(tab: i32) -> bool {
     TAB_BUTTONS.iter().any(|&(_, id)| id == tab)
 }
@@ -200,6 +224,57 @@ mod tests {
         let names: std::collections::HashSet<_> = TAB_BUTTONS.iter().map(|b| b.0).collect();
         let ids: std::collections::HashSet<_> = TAB_BUTTONS.iter().map(|b| b.1).collect();
         assert_eq!((names.len(), ids.len()), (9, 9));
+    }
+
+    fn label_buttons(
+        mem: &FakeMemory,
+        labels: &[(i32, &str, u64, Option<u64>)],
+    ) -> Vec<(i32, Window)> {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, &(tab, text, capacity, size))| {
+                let at = 0x1000 * (i as u64 + 1);
+                put_label(mem, at, text, capacity, size);
+                (
+                    tab,
+                    Window {
+                        addr: at - LABEL_OFFSET,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn label_headers_accept_empty_inline_and_heap_strings() {
+        let mem = FakeMemory::new();
+        let buttons = label_buttons(
+            &mem,
+            &[
+                (0, "", 7, None),
+                (2, "主要的", 7, None),
+                (1, "<string;GUI2_00000365>", 23, None),
+            ],
+        );
+        assert_eq!(label_header_mismatch(&mem, &buttons), Ok(None));
+    }
+
+    #[test]
+    fn label_headers_reject_impossible_size_or_capacity() {
+        for (capacity, size) in [(3, Some(2)), (7, Some(9)), (MAX_LABEL_CHARS + 1, Some(1))] {
+            let mem = FakeMemory::new();
+            let buttons = label_buttons(&mem, &[(0, "主要的", 7, None), (2, "x", capacity, size)]);
+            let msg = label_header_mismatch(&mem, &buttons)
+                .unwrap()
+                .expect("mismatch");
+            assert!(msg.contains("HouseFilterButton"), "{msg}");
+            assert!(
+                msg.contains(&format!("size={}", size.unwrap()))
+                    && msg.contains(&format!("capacity={capacity}")),
+                "{msg}"
+            );
+        }
     }
 
     #[test]

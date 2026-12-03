@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::chat_tabs::{
-    CHATBOX_WINDOW, MAX_BROADCAST_RECORDS, TabState, find_tab_buttons, read_current_tab,
-    read_tab_state,
+    CHATBOX_WINDOW, MAX_BROADCAST_RECORDS, TabState, find_tab_buttons, label_header_mismatch,
+    read_current_tab, read_tab_state,
 };
 use super::hook::add_line::{
     self, AddLineHook, AddLineSite, HEADER, HookRecord, SLOT_SIZE, SLOTS, group_broadcasts,
@@ -202,6 +202,8 @@ pub struct WizChatReader {
     held: (u64, usize),
     refound: bool,
     no_chatbox: Vec<u64>,
+    /// 分頁按鈕對不上這版遊戲的（PID, 說明）：同一程序不再掛入，直接回報不相容。
+    tab_mismatch: Option<(u32, String)>,
 }
 
 impl Drop for WizChatReader {
@@ -244,6 +246,7 @@ impl WizChatReader {
             held: (0, 0),
             refound: false,
             no_chatbox: Vec::new(),
+            tab_mismatch: None,
         }
     }
 
@@ -518,7 +521,17 @@ impl WizChatReader {
         };
         if self.buttons.is_none() {
             let root = self.root()?;
-            let found = find_tab_buttons(self.conn().mem.as_ref(), root)?;
+            let mem = self.conn().mem.as_ref();
+            let found = find_tab_buttons(mem, root)?;
+            let mismatch = if found.is_empty() {
+                Some(format!("no chat tab buttons found (chat box {chatbox:#x})"))
+            } else {
+                label_header_mismatch(mem, &found)?
+            };
+            if let Some(detail) = mismatch {
+                self.reject_tab_layout(detail);
+                return Ok(None);
+            }
             self.buttons = Some(found);
         }
         let buttons = self.buttons.as_deref().unwrap_or_default();
@@ -528,6 +541,16 @@ impl WizChatReader {
             self.conn().cur_tab,
             buttons,
         )?))
+    }
+
+    /// 分頁按鈕對不上這版遊戲：拆掉 hook 並記住這個程序，之後的連線直接回報不相容。
+    fn reject_tab_layout(&mut self, detail: String) {
+        log(format!(
+            "[reader] chat tab layout does not fit this game build (slot={}, pid={}): {detail}",
+            self.slot, self.pid
+        ));
+        self.teardown();
+        self.tab_mismatch = Some((self.pid, detail));
     }
 
     /// 只讀已知 ChatBox 的目前分頁（一次記憶體讀取）；沒有、讀不到或超出範圍回 None。
@@ -701,6 +724,14 @@ impl WizChatReader {
             self.last_attach_failure = None;
         }
         self.pid = pid;
+        if let Some((at, detail)) = &self.tab_mismatch {
+            if *at == pid {
+                return Err(GameNotRunning::VersionMismatch(format!(
+                    "chat tab layout does not fit this game build: {detail} (pid={pid})"
+                )));
+            }
+            self.tab_mismatch = None;
+        }
         if self.path_logged_for != pid {
             self.path_logged_for = pid;
             let path = process::install_path_of(pid)
