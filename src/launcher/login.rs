@@ -287,7 +287,7 @@ pub async fn sign_in(
     steam: Option<&SteamTicket>,
 ) -> Result<LoginOutcome, LoginError> {
     let run = async {
-        let stream = connect_any(LOGIN_ADDR).await.map_err(|e| {
+        let stream = connect_any(LOGIN_ADDR, None).await.map_err(|e| {
             log(format!("[login] connect {LOGIN_ADDR} failed: {}", e.error));
             LoginError::Connect(e.error.to_string())
         })?;
@@ -308,13 +308,30 @@ pub async fn sign_in(
 /// 啟動前探測登入伺服器：解析出的位址全部拒絕連線時回系統錯誤原文；連得上、逾時或其他錯誤回 `None`。
 pub async fn login_refused() -> Option<String> {
     let started = Instant::now();
-    let probed = tokio::time::timeout(PROBE_TIMEOUT, connect_any(LOGIN_ADDR)).await;
-    let (refused, detail) = match probed {
-        Ok(Ok(_)) => (None, String::new()),
-        Ok(Err(e)) => (
-            e.all_refused.then(|| e.error.to_string()),
-            format!(" error={}", e.error),
-        ),
+    // 每個位址各自 5 秒；外層多留一倍給 DNS 解析
+    let probe = connect_any(LOGIN_ADDR, Some(PROBE_TIMEOUT));
+    let (refused, detail) = match tokio::time::timeout(PROBE_TIMEOUT * 2, probe).await {
+        Ok(Ok(stream)) => {
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            (None, format!(" connected={peer}"))
+        }
+        Ok(Err(e)) => {
+            let results: Vec<String> = e
+                .failures
+                .iter()
+                .map(|(addr, kind)| format!("{addr}={kind:?}"))
+                .collect();
+            let detail = format!(
+                " addrs={} results=[{}] error={}",
+                e.failures.len(),
+                results.join(","),
+                e.error
+            );
+            (e.all_refused.then(|| e.error.to_string()), detail)
+        }
         Err(_) => (None, " timed_out=true".to_owned()),
     };
     log(format!(
