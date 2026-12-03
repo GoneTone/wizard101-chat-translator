@@ -69,7 +69,7 @@ pub fn failure_text(failure: &Failure) -> String {
         Failure::KindCorrected(_) => t("launch.kind_corrected", &[]),
         Failure::Launch(LaunchError::ClientMissing) => t("launch.failed_client_missing", &[]),
         Failure::Launch(LaunchError::Spawn(e)) => with_error("launch.failed_spawn", e),
-        Failure::Patch => t("launch.not_started", &[]),
+        Failure::Patch | Failure::LoginRefused => t("launch.not_started", &[]),
     }
 }
 
@@ -88,7 +88,7 @@ pub fn login_error_text(e: &LoginError) -> String {
 pub(crate) fn status_color(status: &LaunchStatus) -> Color32 {
     match status {
         LaunchStatus::Opened => theme::OK,
-        LaunchStatus::Failed(Failure::Patch) => theme::TEXT_SECONDARY,
+        LaunchStatus::Failed(Failure::Patch | Failure::LoginRefused) => theme::TEXT_SECONDARY,
         LaunchStatus::Failed(_) => theme::ERROR,
         LaunchStatus::Waiting(_) | LaunchStatus::LoggingIn | LaunchStatus::SkippedRunning => {
             theme::TEXT_SECONDARY

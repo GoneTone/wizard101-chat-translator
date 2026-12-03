@@ -678,6 +678,7 @@ impl App {
                 }
                 self.launch.set_launch_status(&id, status);
             }
+            UiEvent::LoginRefused(refused) => self.launch.set_login_refused(refused),
             UiEvent::RunningAccounts(names) => self.launch.set_running(names),
             UiEvent::LocalLoading(model) => {
                 self.banners.set_local_loading(model);

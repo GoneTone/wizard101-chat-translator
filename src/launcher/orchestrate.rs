@@ -36,6 +36,8 @@ pub enum Failure {
     Launch(LaunchError),
     /// 安裝沒通過更新檢查而未啟動；原因只顯示在該安裝的狀態。
     Patch,
+    /// 登入伺服器拒絕連線，整批沒有啟動；原因只顯示在遊戲伺服器卡片。
+    LoginRefused,
 }
 
 /// 單一帳號的啟動進度與結果。
@@ -109,6 +111,10 @@ pub trait LauncherDeps: Sync {
     fn report_patch(&self, source: InstallSource, status: Option<&PatchStatus>);
     /// 跨批次共用的檢查閘門。
     fn patch_gate(&self) -> &PatchGate;
+    /// 探測登入伺服器；全部位址拒絕連線時回系統錯誤原文。
+    fn login_refused(&self) -> impl Future<Output = Option<String>> + Send;
+    /// 探測結果；`None` 表示正常（收起遊戲伺服器卡片）。
+    fn report_login(&self, refused: Option<&str>);
 }
 
 type PatchResult = Result<PatchOutcome, PatchFailure>;
@@ -239,6 +245,9 @@ async fn catch_check_panic(
 /// 收到單一帳號進度的回呼。
 pub type StatusSink = Box<dyn Fn(&str, &LaunchStatus) + Send + Sync>;
 
+/// 收到登入伺服器探測結果的回呼；`None` 表示正常。
+pub type LoginSink = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// 收到安裝檢查狀態的回呼；檢查跑在背景、可能比送它的這批還久，所以是 `Arc`。
 pub type PatchSink = Arc<dyn Fn(InstallSource, Option<&PatchStatus>) + Send + Sync>;
 
@@ -247,6 +256,7 @@ pub struct SystemDeps {
     pub installs: Vec<Install>,
     pub on_status: StatusSink,
     pub on_patch: PatchSink,
+    pub on_login: LoginSink,
     pub patch_gate: Arc<PatchGate>,
 }
 
@@ -314,6 +324,12 @@ impl LauncherDeps for SystemDeps {
     fn patch_gate(&self) -> &PatchGate {
         &self.patch_gate
     }
+    async fn login_refused(&self) -> Option<String> {
+        login::login_refused().await
+    }
+    fn report_login(&self, refused: Option<&str>) {
+        (self.on_login)(refused);
+    }
 }
 
 impl Borrow<SteamTicket> for SteamSession {
@@ -338,13 +354,16 @@ type Prepared<'a, D> = Result<(&'a Install, Zeroizing<String>, Entered<'a, D>), 
 /// 等完檢查的帳號：通過的帶著登入要用的東西，否則是已定的結果。
 type Checked<'a, D> = Result<(Queued<'a, D>, PatchOutcome), LaunchStatus>;
 
-/// 不必等檢查就能判定的先判定（已在執行、沒有安裝、密碼解不開），其餘排進該安裝的檢查。
-fn prepare<'a, D: LauncherDeps>(
+/// 本機就能判定的結果：已在執行、沒有安裝、密碼解不開。
+type Local<'a> = Result<(&'a Install, Zeroizing<String>), LaunchStatus>;
+
+/// 不必連線就能判定的先判定，其餘回報等待檢查。
+fn judge<'a, D: LauncherDeps>(
     account: &Account,
-    deps: &'a D,
+    deps: &D,
     installs: &'a [Install],
     running: &[String],
-) -> Prepared<'a, D> {
+) -> Local<'a> {
     if is_listed(running, &account.name) {
         return Err(LaunchStatus::SkippedRunning);
     }
@@ -352,6 +371,15 @@ fn prepare<'a, D: LauncherDeps>(
     let install = select_install(installs, account.kind).map_err(|e| failed(Failure::Launch(e)))?;
     let password = deps.password(account).ok_or(failed(Failure::Password))?;
     deps.report(&account.id, &LaunchStatus::Waiting(install.source));
+    Ok((install, password))
+}
+
+/// 登入伺服器拒絕連線就不排進檢查，否則排進該安裝的檢查。
+fn prepare<'a, D: LauncherDeps>(local: Local<'a>, deps: &'a D, refused: bool) -> Prepared<'a, D> {
+    let (install, password) = local?;
+    if refused {
+        return Err(LaunchStatus::Failed(Failure::LoginRefused));
+    }
     Ok((install, password, PatchWait::enter(deps, install, true)))
 }
 
@@ -463,10 +491,26 @@ pub async fn launch_accounts<D: LauncherDeps>(
     let running = deps.running_accounts().await;
     let machine = deps.machine_id();
     let machine = machine.as_str();
-    // 先全部排進檢查：逐一輪到的 Steam 帳號也算等待中，檢查才不會被前一個帳號提早收掉
-    let (official, steam): (Vec<_>, Vec<_>) = selected
+    let local: Vec<_> = selected
         .iter()
-        .map(|a| (a, prepare(a, deps, &installs, &running)))
+        .map(|a| (a, judge(a, deps, &installs, &running)))
+        .collect();
+    let pending = local.iter().filter(|(_, l)| l.is_ok()).count();
+    // 登入伺服器是共用的：整批只探測一次，被拒絕就都不必檢查與登入
+    let refused = pending > 0 && {
+        let refused = deps.login_refused().await;
+        deps.report_login(refused.as_deref());
+        refused.is_some()
+    };
+    if refused {
+        log(format!(
+            "[launch] login server refused; blocking {pending} account(s)"
+        ));
+    }
+    // 先全部排進檢查：逐一輪到的 Steam 帳號也算等待中，檢查才不會被前一個帳號提早收掉
+    let (official, steam): (Vec<_>, Vec<_>) = local
+        .into_iter()
+        .map(|(a, l)| (a, prepare(l, deps, refused)))
         .partition(|(a, _)| a.kind == AccountKind::Official);
     // Steam 一次只能發一張票據：Steam 帳號逐一登入，但檢查一起等，通過就都顯示登入中
     let steam_in_turn = async {
@@ -552,6 +596,12 @@ mod tests {
         logging_in: Notify,
         steam_active: AtomicUsize,
         steam_peak: AtomicUsize,
+        /// 登入埠探測的結果：`Some` 是全部拒絕。
+        refused: Option<String>,
+        probes: AtomicUsize,
+        login_reports: Mutex<Vec<Option<String>>>,
+        /// 密碼解不開的帳號。
+        no_password: Option<&'static str>,
     }
 
     fn passed(seconds: u64) -> PatchResult {
@@ -582,6 +632,10 @@ mod tests {
                 logging_in: Notify::new(),
                 steam_active: AtomicUsize::new(0),
                 steam_peak: AtomicUsize::new(0),
+                refused: None,
+                probes: AtomicUsize::new(0),
+                login_reports: Mutex::default(),
+                no_password: None,
             }
         }
     }
@@ -604,8 +658,8 @@ mod tests {
         async fn running_accounts(&self) -> Vec<String> {
             self.running.lock().unwrap().clone()
         }
-        fn password(&self, _: &Account) -> Option<Zeroizing<String>> {
-            Some(Zeroizing::new("pw".into()))
+        fn password(&self, account: &Account) -> Option<Zeroizing<String>> {
+            (self.no_password != Some(account.id.as_str())).then(|| Zeroizing::new("pw".into()))
         }
         fn machine_id(&self) -> String {
             "machine".into()
@@ -693,6 +747,17 @@ mod tests {
         fn patch_gate(&self) -> &PatchGate {
             &self.gate
         }
+        async fn login_refused(&self) -> Option<String> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            self.events.lock().unwrap().push("probe".into());
+            self.refused.clone()
+        }
+        fn report_login(&self, refused: Option<&str>) {
+            self.login_reports
+                .lock()
+                .unwrap()
+                .push(refused.map(str::to_owned));
+        }
     }
 
     fn reports_of(fake: &Fake, id: &str) -> Vec<LaunchStatus> {
@@ -710,6 +775,80 @@ mod tests {
 
     fn status_of<'a>(results: &'a [(String, LaunchStatus)], id: &str) -> &'a LaunchStatus {
         &results.iter().find(|(i, _)| i == id).unwrap().1
+    }
+
+    /// 登入埠全部拒絕：整批只探測一次，官網與 Steam 帳號都不跑更新檢查、不登入。
+    #[tokio::test]
+    async fn refused_login_blocks_every_account_before_the_check() {
+        let fake = Fake {
+            refused: Some("refused".into()),
+            ..Fake::default()
+        };
+        let selected = [
+            account("o", AccountKind::Official),
+            account("s", AccountKind::Steam),
+        ];
+        let results = launch_accounts(&selected, &fake).await;
+        for id in ["o", "s"] {
+            assert_eq!(
+                *status_of(&results, id),
+                LaunchStatus::Failed(Failure::LoginRefused)
+            );
+        }
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.checks.load(Ordering::SeqCst), 0);
+        assert!(fake.spawned.lock().unwrap().is_empty());
+        assert_eq!(
+            *fake.login_reports.lock().unwrap(),
+            [Some("refused".to_string())]
+        );
+    }
+
+    /// 探測排在回報等待之後、更新檢查之前；正常時回報 `None` 收起卡片。
+    #[tokio::test]
+    async fn the_probe_runs_after_waiting_and_before_the_install_check() {
+        let fake = Fake::default();
+        launch_accounts(&[account("o", AccountKind::Official)], &fake).await;
+        let events = fake.events.lock().unwrap();
+        let at = |e: &str| events.iter().position(|x| x.starts_with(e)).unwrap();
+        assert!(at("o Waiting") < at("probe"));
+        assert!(at("probe") < at("check "));
+        assert_eq!(*fake.login_reports.lock().unwrap(), [None]);
+    }
+
+    /// 沒有帳號需要連線時不探測。
+    #[tokio::test]
+    async fn no_probe_when_nothing_needs_the_server() {
+        let fake = Fake {
+            running: Mutex::new(vec!["a-name".into()]),
+            ..Fake::default()
+        };
+        launch_accounts(&[account("a", AccountKind::Official)], &fake).await;
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 0);
+        assert!(fake.login_reports.lock().unwrap().is_empty());
+    }
+
+    /// 本機就失敗的帳號維持原本的原因，不改成登入埠被拒。
+    #[tokio::test]
+    async fn local_failures_keep_their_own_result_when_refused() {
+        let fake = Fake {
+            refused: Some("refused".into()),
+            no_password: Some("a"),
+            ..Fake::default()
+        };
+        let selected = [
+            account("a", AccountKind::Official),
+            account("b", AccountKind::Official),
+        ];
+        let results = launch_accounts(&selected, &fake).await;
+        assert_eq!(
+            *status_of(&results, "a"),
+            LaunchStatus::Failed(Failure::Password)
+        );
+        assert_eq!(
+            *status_of(&results, "b"),
+            LaunchStatus::Failed(Failure::LoginRefused)
+        );
     }
 
     #[tokio::test]
@@ -893,10 +1032,12 @@ mod tests {
             *fake.events.lock().unwrap(),
             [
                 "a Waiting(Official)",
+                "probe",
                 r"check C:\W101 start",
                 r"check C:\W101 end",
                 "a LoggingIn",
                 "b Waiting(Official)",
+                "probe",
                 "a Opened",
                 "hide Official",
                 r"check D:\W101 start",
@@ -1145,6 +1286,7 @@ mod tests {
             installs: Vec::new(),
             on_status: Box::new(|_, _| {}),
             on_patch: Arc::new(|_, _| {}),
+            on_login: Box::new(|_| {}),
             patch_gate: Arc::default(),
         };
         assert_send(&launch_accounts(&[], &deps));
