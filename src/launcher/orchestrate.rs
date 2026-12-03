@@ -172,17 +172,30 @@ impl<'a, D: LauncherDeps> PatchWait<'a, D> {
                 .shared(),
             waiters: 0,
         });
+        Ok(Self::wait_on(deps, install, entry))
+    }
+
+    /// 同位置的檢查正在跑（或剛結束還沒收起）就加入；沒有就不開新的。
+    fn join_running(deps: &'a D, install: &'a Install) -> Option<Self> {
+        let mut checks = lock(&deps.patch_gate().checks);
+        let entry = checks
+            .get_mut(&install.source)
+            .filter(|e| e.root == install.root)?;
+        Some(Self::wait_on(deps, install, entry))
+    }
+
+    fn wait_on(deps: &'a D, install: &'a Install, entry: &mut GateEntry) -> Self {
         entry.waiters += 1;
         log(format!(
             "[launch] waiting for install check: root={} waiters={}",
             install.root.display(),
             entry.waiters
         ));
-        Ok(Self {
+        Self {
             deps,
             install,
             check: entry.check.clone(),
-        })
+        }
     }
 
     /// 等到加入為止：每次有檢查收起就再試一次。
@@ -354,16 +367,17 @@ type Prepared<'a, D> = Result<(&'a Install, Zeroizing<String>, Entered<'a, D>), 
 /// 等完檢查的帳號：通過的帶著登入要用的東西，否則是已定的結果。
 type Checked<'a, D> = Result<(Queued<'a, D>, PatchOutcome), LaunchStatus>;
 
-/// 本機就能判定的結果：已在執行、沒有安裝、密碼解不開。
-type Local<'a> = Result<(&'a Install, Zeroizing<String>), LaunchStatus>;
+/// 本機就能判定的結果（已在執行、沒有安裝、密碼解不開）；其餘帶著已加入的檢查（同位置正在跑時）。
+type Local<'a, D> =
+    Result<(&'a Install, Zeroizing<String>, Option<PatchWait<'a, D>>), LaunchStatus>;
 
-/// 不必連線就能判定的先判定，其餘回報等待檢查。
+/// 不必連線就能判定的先判定，其餘回報等待檢查，並先加入同位置正在跑的檢查。
 fn judge<'a, D: LauncherDeps>(
     account: &Account,
-    deps: &D,
+    deps: &'a D,
     installs: &'a [Install],
     running: &[String],
-) -> Local<'a> {
+) -> Local<'a, D> {
     if is_listed(running, &account.name) {
         return Err(LaunchStatus::SkippedRunning);
     }
@@ -371,16 +385,23 @@ fn judge<'a, D: LauncherDeps>(
     let install = select_install(installs, account.kind).map_err(|e| failed(Failure::Launch(e)))?;
     let password = deps.password(account).ok_or(failed(Failure::Password))?;
     deps.report(&account.id, &LaunchStatus::Waiting(install.source));
-    Ok((install, password))
+    // 探測登入伺服器期間另一批可能放開這份檢查；先加入它才不會被收掉而重跑
+    let joined = PatchWait::join_running(deps, install);
+    Ok((install, password, joined))
 }
 
 /// 登入伺服器拒絕連線就不排進檢查，否則排進該安裝的檢查。
-fn prepare<'a, D: LauncherDeps>(local: Local<'a>, deps: &'a D, refused: bool) -> Prepared<'a, D> {
-    let (install, password) = local?;
+fn prepare<'a, D: LauncherDeps>(
+    local: Local<'a, D>,
+    deps: &'a D,
+    refused: bool,
+) -> Prepared<'a, D> {
+    let (install, password, joined) = local?;
     if refused {
         return Err(LaunchStatus::Failed(Failure::LoginRefused));
     }
-    Ok((install, password, PatchWait::enter(deps, install, true)))
+    let entered = joined.map_or_else(|| PatchWait::enter(deps, install, true), Ok);
+    Ok((install, password, entered))
 }
 
 /// 等這份安裝的檢查；通過就回報登入中。
@@ -497,11 +518,14 @@ pub async fn launch_accounts<D: LauncherDeps>(
         .collect();
     let pending = local.iter().filter(|(_, l)| l.is_ok()).count();
     // 登入伺服器是共用的：整批只探測一次，被拒絕就都不必檢查與登入
-    let refused = pending > 0 && {
-        let refused = deps.login_refused().await;
-        deps.report_login(refused.as_deref());
-        refused.is_some()
+    let refused = if pending > 0 {
+        deps.login_refused().await
+    } else {
+        None
     };
+    // 沒探測時也收起：上一批留下的原因已經過時
+    deps.report_login(refused.as_deref());
+    let refused = refused.is_some();
     if refused {
         log(format!(
             "[launch] login server refused; blocking {pending} account(s)"
@@ -602,6 +626,8 @@ mod tests {
         login_reports: Mutex<Vec<Option<String>>>,
         /// 密碼解不開的帳號。
         no_password: Option<&'static str>,
+        /// 探測要花的時間。
+        probe_delay: Duration,
     }
 
     fn passed(seconds: u64) -> PatchResult {
@@ -636,6 +662,7 @@ mod tests {
                 probes: AtomicUsize::new(0),
                 login_reports: Mutex::default(),
                 no_password: None,
+                probe_delay: Duration::ZERO,
             }
         }
     }
@@ -750,6 +777,9 @@ mod tests {
         async fn login_refused(&self) -> Option<String> {
             self.probes.fetch_add(1, Ordering::SeqCst);
             self.events.lock().unwrap().push("probe".into());
+            if !self.probe_delay.is_zero() {
+                tokio::time::sleep(self.probe_delay).await;
+            }
             self.refused.clone()
         }
         fn report_login(&self, refused: Option<&str>) {
@@ -816,7 +846,7 @@ mod tests {
         assert_eq!(*fake.login_reports.lock().unwrap(), [None]);
     }
 
-    /// 沒有帳號需要連線時不探測。
+    /// 沒有帳號需要連線時不探測，並收起上一批留下的遊戲伺服器卡片。
     #[tokio::test]
     async fn no_probe_when_nothing_needs_the_server() {
         let fake = Fake {
@@ -825,7 +855,29 @@ mod tests {
         };
         launch_accounts(&[account("a", AccountKind::Official)], &fake).await;
         assert_eq!(fake.probes.load(Ordering::SeqCst), 0);
-        assert!(fake.login_reports.lock().unwrap().is_empty());
+        assert_eq!(*fake.login_reports.lock().unwrap(), [None]);
+    }
+
+    /// 探測期間另一批的檢查結束：這批已先加入它，不必重跑檢查，安裝狀態也不會先收起。
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_waiting_for_the_probe_joins_a_running_check() {
+        let fake = Fake {
+            slow_sign_in: Some("a-name"),
+            // 比第一批從登入到結束（100 ms）還久
+            probe_delay: Duration::from_millis(200),
+            ..Fake::default()
+        };
+        let first = async { launch_accounts(&[account("a", AccountKind::Official)], &fake).await };
+        let second = async {
+            fake.logging_in.notified().await;
+            launch_accounts(&[account("b", AccountKind::Official)], &fake).await
+        };
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a[0].1, LaunchStatus::Opened);
+        assert_eq!(b[0].1, LaunchStatus::Opened);
+        assert_eq!(fake.checks.load(Ordering::SeqCst), 1);
+        let hides = fake.events.lock().unwrap();
+        assert_eq!(hides.iter().filter(|e| e.starts_with("hide")).count(), 1);
     }
 
     /// 本機就失敗的帳號維持原本的原因，不改成登入埠被拒。
