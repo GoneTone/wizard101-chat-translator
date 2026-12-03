@@ -16,6 +16,8 @@ pub(super) const MB: f64 = (1u64 << 20) as f64;
 const MIN_INTERVAL: Duration = Duration::from_millis(50);
 /// 速度取最近這段時間的平均：資料分段送達，短時間內量到的忽快忽慢。
 const WINDOW: Duration = Duration::from_secs(8);
+/// 這麼久沒有進度就先不顯示速度：含停頓的平均很小，會算出好幾小時的剩餘時間。
+const STALL: Duration = Duration::from_secs(2);
 /// 第一筆速度一有就顯示，之後每隔這麼久才換（已下載量與剩餘時間跟著換）：數字不會一直跳。
 const SHOW_EVERY: Duration = Duration::from_secs(1);
 
@@ -32,6 +34,8 @@ struct Track {
     samples: VecDeque<(Instant, u64)>,
     /// 顯示中的速度與換上的時間。
     shown: Option<(Instant, Speed)>,
+    /// 最近一次已下載量增加的時間。
+    progressed: Option<Instant>,
 }
 
 /// 各下載中模型的速度（位元組／秒）。
@@ -73,6 +77,13 @@ impl Rates {
                 .is_some_and(|&(at, _)| since(at) < MIN_INTERVAL)
             {
                 continue;
+            }
+            if track.samples.back().is_none_or(|&(_, d)| done > d) {
+                track.progressed = Some(now);
+            } else if track.progressed.is_some_and(|at| since(at) >= STALL) {
+                // 恢復後只用恢復後的取樣，速度才不會被停頓拖慢
+                track.samples.clear();
+                track.shown = None;
             }
             track.samples.push_back((now, done));
             while track
@@ -208,6 +219,24 @@ mod tests {
         assert_eq!(speed(&rates), None);
         rates.observe(at(9500), &Snapshot::default());
         assert!(rates.seen.is_empty());
+    }
+
+    /// 2 秒沒有進度就先不顯示速度；恢復後只用恢復後的取樣，不會被停頓拖慢。
+    #[test]
+    fn a_stall_hides_the_speed_until_progress_resumes() {
+        let mut rates = Rates::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let rate = |rates: &Rates| rates.speed("m").map(|s| s.rate);
+        rates.observe(at(0), &snapshot(0));
+        rates.observe(at(1000), &snapshot(500));
+        assert_eq!(rate(&rates), Some(500.0));
+        rates.observe(at(2000), &snapshot(500));
+        assert!(rate(&rates).is_some(), "a short pause keeps the speed");
+        rates.observe(at(3000), &snapshot(500));
+        assert_eq!(rate(&rates), None);
+        rates.observe(at(3500), &snapshot(600));
+        assert_eq!(rate(&rates), Some(200.0));
     }
 
     /// 剩餘時間照速度換上當下的已下載量算，速度沒換時不跟著進度變。
