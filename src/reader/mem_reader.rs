@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::chat_tabs::{
-    CHATBOX_WINDOW, MAX_BROADCAST_RECORDS, TabState, find_tab_buttons, read_current_tab,
-    read_tab_state,
+    CHATBOX_WINDOW, MAX_BROADCAST_RECORDS, TabState, find_tab_buttons, label_header_mismatch,
+    read_current_tab, read_tab_state,
 };
 use super::hook::add_line::{
     self, AddLineHook, AddLineSite, HEADER, HookRecord, SLOT_SIZE, SLOTS, group_broadcasts,
@@ -103,6 +103,8 @@ struct Attached {
     arena: Option<StubArena>,
     export: u64,
     ring: u64,
+    /// 從 AddLine 解出的目前分頁偏移。
+    cur_tab: u64,
 }
 
 enum AttachError {
@@ -200,6 +202,10 @@ pub struct WizChatReader {
     held: (u64, usize),
     refound: bool,
     no_chatbox: Vec<u64>,
+    /// 分頁按鈕對不上這版遊戲的（PID, 說明）：同一程序不再掛入，直接回報不相容。
+    tab_mismatch: Option<(u32, String)>,
+    /// 上一次找按鈕已經不合格：再不合格一次才判定不相容。
+    tab_layout_missed: bool,
 }
 
 impl Drop for WizChatReader {
@@ -242,6 +248,8 @@ impl WizChatReader {
             held: (0, 0),
             refound: false,
             no_chatbox: Vec::new(),
+            tab_mismatch: None,
+            tab_layout_missed: false,
         }
     }
 
@@ -512,24 +520,56 @@ impl WizChatReader {
             self.refind_chatbox()?;
         }
         let Some(chatbox) = self.chatbox else {
+            self.tab_layout_missed = false;
             return Ok(None);
         };
         if self.buttons.is_none() {
             let root = self.root()?;
-            let found = find_tab_buttons(self.conn().mem.as_ref(), root)?;
+            let mem = self.conn().mem.as_ref();
+            let found = find_tab_buttons(mem, root)?;
+            let mismatch = if found.is_empty() {
+                Some(format!("no chat tab buttons found (chat box {chatbox:#x})"))
+            } else {
+                label_header_mismatch(mem, &found)?
+            };
+            if let Some(detail) = mismatch {
+                // 找聊天框與找按鈕是分開的走訪，單次不合格可能剛好撞上換區
+                if std::mem::replace(&mut self.tab_layout_missed, true) {
+                    self.reject_tab_layout(detail);
+                } else {
+                    log(format!(
+                        "[reader] chat tab layout check failed once, rechecking next poll (slot={}, pid={}): {detail}",
+                        self.slot, self.pid
+                    ));
+                }
+                return Ok(None);
+            }
+            self.tab_layout_missed = false;
             self.buttons = Some(found);
         }
         let buttons = self.buttons.as_deref().unwrap_or_default();
         Ok(Some(read_tab_state(
             self.conn().mem.as_ref(),
             chatbox,
+            self.conn().cur_tab,
             buttons,
         )?))
     }
 
+    /// 分頁按鈕對不上這版遊戲：拆掉 hook 並記住這個程序，之後的連線直接回報不相容。
+    fn reject_tab_layout(&mut self, detail: String) {
+        log(format!(
+            "[reader] chat tab layout does not fit this game build (slot={}, pid={}): {detail}",
+            self.slot, self.pid
+        ));
+        self.teardown();
+        self.tab_mismatch = Some((self.pid, detail));
+    }
+
     /// 只讀已知 ChatBox 的目前分頁（一次記憶體讀取）；沒有、讀不到或超出範圍回 None。
     pub fn current_tab(&self) -> Option<i32> {
-        read_current_tab(self.attached.as_ref()?.mem.as_ref(), self.chatbox?)
+        let conn = self.attached.as_ref()?;
+        read_current_tab(conn.mem.as_ref(), self.chatbox?, conn.cur_tab)
     }
 
     /// 遊戲聊天輸入框目前是否開啟；未連上或讀取失敗一律視為關閉。
@@ -697,6 +737,14 @@ impl WizChatReader {
             self.last_attach_failure = None;
         }
         self.pid = pid;
+        if let Some((at, detail)) = &self.tab_mismatch {
+            if *at == pid {
+                return Err(GameNotRunning::VersionMismatch(format!(
+                    "chat tab layout does not fit this game build: {detail} (pid={pid})"
+                )));
+            }
+            self.tab_mismatch = None;
+        }
         if self.path_logged_for != pid {
             self.path_logged_for = pid;
             let path = process::install_path_of(pid)
@@ -713,6 +761,7 @@ impl WizChatReader {
             arena: None,
             export: 0,
             ring: 0,
+            cur_tab: 0,
         });
         let waited = match self.attach() {
             Ok(waited) => waited,
@@ -765,14 +814,15 @@ impl WizChatReader {
             let lea_disp = i32::from_le_bytes(addline.original[4..].try_into().expect("4 bytes"));
             log(format!(
                 "[reader] hook sites located in {}ms (slot={}, pid={}, root_jump={:#x}, \
-                 root_base={}, addline_jump={:#x}, pushes={}, lea_disp={lea_disp})",
+                 root_base={}, addline_jump={:#x}, pushes={}, lea_disp={lea_disp}, cur_tab={:#x})",
                 ((self.clock.now)() - started).as_millis(),
                 self.slot,
                 self.pid,
                 root.jump.wrapping_sub(base).wrapping_add(IMAGE_BASE),
                 reg_name(root.base),
                 addline.jump.wrapping_sub(base).wrapping_add(IMAGE_BASE),
-                addline.pushes
+                addline.pushes,
+                addline.cur_tab_offset
             ));
         }
         let arena = match StubArena::install(mem) {
@@ -787,6 +837,7 @@ impl WizChatReader {
                 return Err(err.into());
             }
         };
+        conn.cur_tab = addline.cur_tab_offset;
         let arena = conn.arena.insert(arena);
         conn.export = RootWindowHook::install(conn.mem.as_ref(), arena, &root)?.export_addr();
         self.save_hook_state();
@@ -915,6 +966,7 @@ impl WizChatReader {
         self.buttons = None;
         self.foreign.clear();
         self.tabs_logged = None;
+        self.tab_layout_missed = false;
         self.held = (0, 0);
     }
 

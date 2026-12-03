@@ -2,12 +2,12 @@
 
 use crate::common;
 
-use common::fake_game::{put_button, put_children, put_name, put_slot};
+use common::fake_game::{CUR_TAB, put_button, put_children, put_name, put_slot};
 use common::spy_memory::SpyMemory;
 use serde_json::Value;
 use wizard101_chat_translator::game::memory::{FakeMemory, MemError};
 use wizard101_chat_translator::reader::chat_tabs::{
-    CUR_TAB_OFFSET, TabError, find_tab_buttons, read_current_tab, read_tab_state, visible_label,
+    TabError, find_tab_buttons, read_current_tab, read_tab_state, visible_label,
 };
 use wizard101_chat_translator::reader::hook::add_line::{
     DATA_OFF, HookRecord, MAX_CHARS, SLOTS, decode_record, group_broadcasts, pending_broadcast,
@@ -289,7 +289,7 @@ fn std_string_heap_when_length_ge_16() {
 fn read_tab_state_lists_visible_tabs_in_button_order() {
     let mem = FakeMemory::new();
     let (root, chatbox) = (0x10_000, 0x11_000);
-    mem.set_bytes(chatbox + CUR_TAB_OFFSET, &1i32.to_le_bytes());
+    mem.set_bytes(chatbox + CUR_TAB, &1i32.to_le_bytes());
     put_children(&mem, root, &[0x20_000, 0x30_000, 0x40_000, 0x50_000]);
     put_button(&mem, 0x20_000, "GroupFilterButton", "Party", 1, 1);
     put_button(&mem, 0x30_000, "MainFilterButton", "Main", 1, 1);
@@ -298,16 +298,16 @@ fn read_tab_state_lists_visible_tabs_in_button_order() {
     let buttons = find_tab_buttons(&mem, Window { addr: root }).unwrap();
     let ids: Vec<i32> = buttons.iter().map(|b| b.0).collect();
     assert_eq!(ids, [0, 1, 2, 3]);
-    let state = read_tab_state(&mem, chatbox, &buttons).unwrap();
+    let state = read_tab_state(&mem, chatbox, CUR_TAB, &buttons).unwrap();
     assert_eq!(state.current, 1);
     assert_eq!(
         state.tabs,
         [(0, "Main".to_owned()), (1, "Party".to_owned())]
     );
-    assert_eq!(read_current_tab(&mem, chatbox), Some(1));
+    assert_eq!(read_current_tab(&mem, chatbox, CUR_TAB), Some(1));
 
-    mem.set_bytes(chatbox + CUR_TAB_OFFSET, &42i32.to_le_bytes());
-    let err = read_tab_state(&mem, chatbox, &buttons).unwrap_err();
+    mem.set_bytes(chatbox + CUR_TAB, &42i32.to_le_bytes());
+    let err = read_tab_state(&mem, chatbox, CUR_TAB, &buttons).unwrap_err();
     assert_eq!(
         err,
         TabError::OutOfRange {
@@ -319,5 +319,5 @@ fn read_tab_state_lists_visible_tabs_in_button_order() {
         err.to_string(),
         "current tab 42 out of range (stale chat box 0x11000?)"
     );
-    assert_eq!(read_current_tab(&mem, chatbox), None);
+    assert_eq!(read_current_tab(&mem, chatbox, CUR_TAB), None);
 }

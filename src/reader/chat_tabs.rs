@@ -7,10 +7,8 @@ use crate::game::memory::{MemError, ProcessMemory, decode_utf16le};
 
 /// 聊天框控件的名稱。
 pub const CHATBOX_WINDOW: &str = "WizardChatBox";
-/// 聊天框內「目前分頁編號」的偏移。
-pub const CUR_TAB_OFFSET: u64 = 0x7A0;
 /// 分頁按鈕內文字（`std::wstring`）的偏移。
-pub const LABEL_OFFSET: u64 = 0x2E0;
+pub const LABEL_OFFSET: u64 = 0x2E8;
 /// wchar_t 內嵌最多 7 字；capacity 達 8 時 +0 是堆積指標。
 pub const SSO_CAPACITY: u64 = 8;
 /// 按鈕文字的長度上限；超過視為讀到垃圾。
@@ -61,13 +59,37 @@ fn read_label(mem: &dyn ProcessMemory, addr: u64) -> Result<String, MemError> {
     Ok(decode_utf16le(&raw))
 }
 
+/// 各按鈕文字的 `std::wstring` 標頭是否結構合法；回第一顆不合法的說明，全部合法回 None。
+///
+/// 只看標頭不看內容：空字串與隱藏分頁的 `<string;...>` 都合法，偏移錯了才會讀到不可能的 size／capacity。
+pub fn label_header_mismatch(
+    mem: &dyn ProcessMemory,
+    buttons: &[(i32, Window)],
+) -> Result<Option<String>, MemError> {
+    for &(tab, button) in buttons {
+        let head = mem.read(button.addr.wrapping_add(LABEL_OFFSET + 0x10), 0x10)?;
+        let size = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+        let capacity = u64::from_le_bytes(head[8..].try_into().expect("8 bytes"));
+        if !(SSO_CAPACITY - 1..=MAX_LABEL_CHARS).contains(&capacity) || size > capacity {
+            let name = TAB_BUTTONS
+                .iter()
+                .find(|&&(_, id)| id == tab)
+                .map_or("?", |&(name, _)| name);
+            return Ok(Some(format!(
+                "{name} label at +{LABEL_OFFSET:#x} has size={size} capacity={capacity}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn is_tab_id(tab: i32) -> bool {
     TAB_BUTTONS.iter().any(|&(_, id)| id == tab)
 }
 
-/// 只讀目前分頁編號（一次記憶體讀取）；讀不到或超出範圍回 None。
-pub fn read_current_tab(mem: &dyn ProcessMemory, chatbox: u64) -> Option<i32> {
-    let current = mem.read_i32(chatbox.wrapping_add(CUR_TAB_OFFSET)).ok()?;
+/// 只讀目前分頁編號（一次記憶體讀取）；讀不到或超出範圍回 None。`cur_tab_offset` 取自 AddLine。
+pub fn read_current_tab(mem: &dyn ProcessMemory, chatbox: u64, cur_tab_offset: u64) -> Option<i32> {
+    let current = mem.read_i32(chatbox.wrapping_add(cur_tab_offset)).ok()?;
     is_tab_id(current).then_some(current)
 }
 
@@ -130,9 +152,10 @@ pub fn find_tab_buttons(
 pub fn read_tab_state(
     mem: &dyn ProcessMemory,
     chatbox: u64,
+    cur_tab_offset: u64,
     buttons: &[(i32, Window)],
 ) -> Result<TabState, TabError> {
-    let current = mem.read_i32(chatbox.wrapping_add(CUR_TAB_OFFSET))?;
+    let current = mem.read_i32(chatbox.wrapping_add(cur_tab_offset))?;
     if !is_tab_id(current) {
         return Err(TabError::OutOfRange { current, chatbox });
     }
@@ -203,13 +226,64 @@ mod tests {
         assert_eq!((names.len(), ids.len()), (9, 9));
     }
 
+    fn label_buttons(
+        mem: &FakeMemory,
+        labels: &[(i32, &str, u64, Option<u64>)],
+    ) -> Vec<(i32, Window)> {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, &(tab, text, capacity, size))| {
+                let at = 0x1000 * (i as u64 + 1);
+                put_label(mem, at, text, capacity, size);
+                (
+                    tab,
+                    Window {
+                        addr: at - LABEL_OFFSET,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn label_headers_accept_empty_inline_and_heap_strings() {
+        let mem = FakeMemory::new();
+        let buttons = label_buttons(
+            &mem,
+            &[
+                (0, "", 7, None),
+                (2, "主要的", 7, None),
+                (1, "<string;GUI2_00000365>", 23, None),
+            ],
+        );
+        assert_eq!(label_header_mismatch(&mem, &buttons), Ok(None));
+    }
+
+    #[test]
+    fn label_headers_reject_impossible_size_or_capacity() {
+        for (capacity, size) in [(3, Some(2)), (7, Some(9)), (MAX_LABEL_CHARS + 1, Some(1))] {
+            let mem = FakeMemory::new();
+            let buttons = label_buttons(&mem, &[(0, "主要的", 7, None), (2, "x", capacity, size)]);
+            let msg = label_header_mismatch(&mem, &buttons)
+                .unwrap()
+                .expect("mismatch");
+            assert!(msg.contains("HouseFilterButton"), "{msg}");
+            assert!(
+                msg.contains(&format!("size={}", size.unwrap()))
+                    && msg.contains(&format!("capacity={capacity}")),
+                "{msg}"
+            );
+        }
+    }
+
     #[test]
     fn current_tab_must_be_a_known_id() {
         let mem = FakeMemory::new();
-        mem.set_bytes(0x1000 + CUR_TAB_OFFSET, &4i32.to_le_bytes());
-        assert_eq!(read_current_tab(&mem, 0x1000), Some(4));
-        mem.set_bytes(0x1000 + CUR_TAB_OFFSET, &9i32.to_le_bytes());
-        assert_eq!(read_current_tab(&mem, 0x1000), None);
-        assert_eq!(read_current_tab(&mem, 0x2000), None);
+        mem.set_bytes(0x1000 + 0x7A8, &4i32.to_le_bytes());
+        assert_eq!(read_current_tab(&mem, 0x1000, 0x7A8), Some(4));
+        mem.set_bytes(0x1000 + 0x7A8, &9i32.to_le_bytes());
+        assert_eq!(read_current_tab(&mem, 0x1000, 0x7A8), None);
+        assert_eq!(read_current_tab(&mem, 0x2000, 0x7A8), None);
     }
 }

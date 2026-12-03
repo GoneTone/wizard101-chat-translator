@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use common::fake_game::{
-    ADDLINE_NEW_BUILD, BASE, RING_SIZE, ROOT_NEW_BUILD, place_addline, place_root_window,
+    ADDLINE_NEW_BUILD, BASE, CUR_TAB, RING_SIZE, ROOT_NEW_BUILD, place_addline, place_root_window,
     put_button, put_children, put_name, put_slot, slot_addr,
 };
 use common::log_capture::{capture_logs, log_lines_with};
@@ -19,7 +19,7 @@ use wizard101_chat_translator::game::memory::{FakeMemory, MemError, MemOp, Proce
 use wizard101_chat_translator::game::process::{
     client_size, client_to_screen, install_path_of, install_root, window_exists, window_pid,
 };
-use wizard101_chat_translator::reader::chat_tabs::{CUR_TAB_OFFSET, TabState};
+use wizard101_chat_translator::reader::chat_tabs::{LABEL_OFFSET, TabState};
 use wizard101_chat_translator::reader::hook::add_line::SLOTS;
 use wizard101_chat_translator::reader::hook::cave::{ARENA_SIZE, MODULE, STUB_EXIT_WAIT};
 use wizard101_chat_translator::reader::hook::state as hook_state;
@@ -397,7 +397,7 @@ fn connect_order_matches_python() {
         format!("[reader] game path: unknown (slot=101, pid={p})"),
         format!(
             "[reader] hook sites located in 0ms (slot=101, pid={p}, root_jump=0x140800000, \
-             root_base=r13, addline_jump=0x141200010, pushes=7, lea_disp=-288)"
+             root_base=r13, addline_jump=0x141200010, pushes=7, lea_disp=-288, cur_tab=0x7a8)"
         ),
         format!(
             "[reader] AddLine hook installed (slot=101, pid={p}, jump=0x141200010, \
@@ -1205,7 +1205,7 @@ fn chatbox_moving_clears_foreign_button_and_input_caches() {
     put_buttons(&g, &[("MainFilterButton", "Main")], &[]);
     put_edit(&g, BOX, EDIT, false);
     let mut r = g.connected(214);
-    g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     assert!(r.tab_state().is_some());
     assert!(!r.input_open());
     g.put(1, &say("Amy", "hi"), 0, OTHER);
@@ -1215,7 +1215,7 @@ fn chatbox_moving_clears_foreign_button_and_input_caches() {
     put_name(&g.mem, OTHER, "WizardChatBox");
     put_edit(&g, OTHER, EDIT + NODE_GAP, true);
     put_buttons_under(&g, OTHER, &[("GroupFilterButton", "Party")]);
-    g.mem.set_bytes(OTHER + CUR_TAB_OFFSET, &1i32.to_le_bytes());
+    g.mem.set_bytes(OTHER + CUR_TAB, &1i32.to_le_bytes());
     g.clock.advance(Duration::from_secs(6));
     g.put(2, &say("Amy", "again"), 0, OTHER);
     assert_eq!(texts(&mut r), [(vec![0], "[Amy] again".to_owned())]);
@@ -1264,9 +1264,9 @@ fn refinding_the_same_chatbox_is_a_no_op() {
     put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
     let mut r = g.connected(216);
     g.mem
-        .set_bytes(BOX + CUR_TAB_OFFSET, &0x4141_4141i32.to_le_bytes());
+        .set_bytes(BOX + CUR_TAB, &0x4141_4141i32.to_le_bytes());
     assert_eq!(r.tab_state(), None);
-    g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     assert_eq!(
         r.tab_state(),
         Some(TabState {
@@ -1382,8 +1382,7 @@ fn put_buttons_under(g: &Game, chatbox: u64, labels: &[(&str, &str)]) {
 fn tab_game(labels: &[(&str, &str)], current: i32) -> Game {
     let g = Game::new();
     put_buttons(&g, labels, &[]);
-    g.mem
-        .set_bytes(BOX + CUR_TAB_OFFSET, &current.to_le_bytes());
+    g.mem.set_bytes(BOX + CUR_TAB, &current.to_le_bytes());
     g
 }
 
@@ -1424,7 +1423,7 @@ fn tab_hidden_after_being_shown_is_dropped() {
     for container in [false, true] {
         let g = Game::new();
         put_buttons(&g, &labels, &[("GroupFilterButton", container)]);
-        g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+        g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
         let mut r = g.connected(302);
         assert_eq!(
             r.tab_state(),
@@ -1446,14 +1445,93 @@ fn tab_state_is_none_without_a_chatbox() {
 }
 
 #[test]
+fn missing_chatbox_is_not_a_tab_mismatch() {
+    let g = Game::new();
+    g.set_chatbox(None);
+    let mut r = g.connected(320);
+    assert_eq!(r.tab_state(), None);
+    assert!(r.anchored());
+    assert_eq!(r.read_new().unwrap(), vec![]);
+}
+
+/// 觸發分頁按鈕不相容，回傳 read_new 的訊息；斷言 hook 已拆、log 有記。
+fn tab_mismatch(g: &Game, slot: u32) -> String {
+    let mut r = g.connected(slot);
+    assert_eq!(r.tab_state(), None);
+    assert!(r.anchored(), "one miss may be a zone change mid-walk");
+    let before = g.mem.ops().len();
+    assert_eq!(r.tab_state(), None);
+    assert!(!r.anchored());
+    assert_eq!(g.mem.ops()[before..], g.restore_ops(true)[..]);
+    assert_eq!(
+        logged(
+            slot,
+            "[reader] chat tab layout does not fit this game build"
+        )
+        .len(),
+        1
+    );
+    let err = r.read_new().unwrap_err();
+    let GameNotRunning::VersionMismatch(msg) = err else {
+        panic!("{err:?}");
+    };
+    assert!(msg.contains("does not fit this game build"), "{msg}");
+    msg
+}
+
+#[test]
+fn a_transient_tab_layout_miss_is_not_a_mismatch() {
+    let g = Game::new();
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
+    let mut r = g.connected(324);
+    assert_eq!(r.tab_state(), None);
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
+    assert!(r.tab_state().is_some());
+    assert!(r.anchored());
+    assert!(logged(324, "does not fit this game build").is_empty());
+}
+
+#[test]
+fn bad_tab_label_header_is_a_version_mismatch() {
+    let g = tab_game(&[("MainFilterButton", "主要的")], 0);
+    g.mem
+        .set_bytes(BUTTONS + LABEL_OFFSET + 0x18, &3u64.to_le_bytes());
+    let msg = tab_mismatch(&g, 321);
+    assert!(msg.contains("MainFilterButton"), "{msg}");
+}
+
+#[test]
+fn chatbox_without_tab_buttons_is_a_version_mismatch() {
+    let g = Game::new();
+    let msg = tab_mismatch(&g, 322);
+    assert!(msg.contains("no chat tab buttons"), "{msg}");
+}
+
+#[test]
+fn tab_mismatch_is_not_rehooked_on_the_same_process() {
+    let g = Game::new();
+    let mut r = g.connected(323);
+    assert_eq!(r.tab_state(), None);
+    assert_eq!(r.tab_state(), None);
+    let ops = g.mem.ops().len();
+    for _ in 0..2 {
+        assert!(matches!(
+            r.read_new(),
+            Err(GameNotRunning::VersionMismatch(_))
+        ));
+    }
+    assert_eq!(g.mem.ops().len(), ops);
+}
+
+#[test]
 fn missing_chatbox_is_rechecked_by_tab_polls_after_the_window() {
     let g = Game::new();
-    g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     g.set_chatbox(None);
     let mut r = g.connected(308);
     assert_eq!(r.tab_state(), None);
     let scans = g.spy.read_count(EXPORT);
-    g.set_chatbox(Some(BOX));
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
     assert_eq!(r.tab_state(), None);
     assert_eq!(
         g.spy.read_count(EXPORT),
@@ -1487,11 +1565,11 @@ fn failing_chatbox_searches_are_throttled_for_tab_polls() {
 #[test]
 fn a_chat_line_still_refinds_the_chatbox_inside_the_window() {
     let g = Game::new();
-    g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     g.set_chatbox(None);
     let mut r = g.connected(310);
     assert_eq!(r.tab_state(), None);
-    g.set_chatbox(Some(BOX));
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
     g.put(1, &say("Amy", "hi"), 0, BOX);
     assert_eq!(texts(&mut r), [(vec![0], "[Amy] hi".to_owned())]);
     assert!(r.tab_state().is_some(), "a found chatbox clears the window");
@@ -1518,7 +1596,7 @@ fn tab_buttons_are_refound_after_the_chatbox_moves() {
     put_name(&g.mem, OTHER, "WizardChatBox");
     put_children(&g.mem, OTHER, &[]);
     put_buttons_under(&g, OTHER, &[("MainFilterButton", "主要的")]);
-    g.mem.set_bytes(OTHER + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    g.mem.set_bytes(OTHER + CUR_TAB, &0i32.to_le_bytes());
     g.put(1, &say("Amy", "hi"), 0, OTHER);
     assert_eq!(texts(&mut r), [(vec![0], "[Amy] hi".to_owned())]);
     assert_eq!(
@@ -1531,9 +1609,11 @@ fn tab_buttons_are_refound_after_the_chatbox_moves() {
 }
 
 #[test]
-fn no_visible_tab_buttons_are_not_rescanned_every_poll() {
+fn hidden_tab_buttons_pass_the_label_check() {
     let g = Game::new();
-    g.mem.set_bytes(BOX + CUR_TAB_OFFSET, &0i32.to_le_bytes());
+    let all_hidden: Vec<(&str, bool)> = TAB_BUTTONS.iter().map(|&n| (n, true)).collect();
+    put_buttons(&g, &[], &all_hidden);
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
     let mut r = g.connected(306);
     let empty = Some(TabState {
         tabs: vec![],
@@ -1543,6 +1623,7 @@ fn no_visible_tab_buttons_are_not_rescanned_every_poll() {
     let scans = g.spy.read_count(EXPORT);
     assert_eq!(r.tab_state(), empty);
     assert_eq!(g.spy.read_count(EXPORT), scans);
+    assert!(r.anchored());
 }
 
 #[test]
@@ -1585,7 +1666,7 @@ fn current_tab_reads_only_the_known_chatbox() {
     assert!(r.tab_state().is_some());
     assert_eq!(r.current_tab(), Some(1));
     g.mem
-        .set_bytes(BOX + CUR_TAB_OFFSET, &0x4141_4141i32.to_le_bytes());
+        .set_bytes(BOX + CUR_TAB, &0x4141_4141i32.to_le_bytes());
     assert_eq!(r.current_tab(), None);
 }
 
