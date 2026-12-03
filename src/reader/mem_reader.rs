@@ -103,6 +103,8 @@ struct Attached {
     arena: Option<StubArena>,
     export: u64,
     ring: u64,
+    /// 從 AddLine 解出的目前分頁偏移。
+    cur_tab: u64,
 }
 
 enum AttachError {
@@ -523,13 +525,15 @@ impl WizChatReader {
         Ok(Some(read_tab_state(
             self.conn().mem.as_ref(),
             chatbox,
+            self.conn().cur_tab,
             buttons,
         )?))
     }
 
     /// 只讀已知 ChatBox 的目前分頁（一次記憶體讀取）；沒有、讀不到或超出範圍回 None。
     pub fn current_tab(&self) -> Option<i32> {
-        read_current_tab(self.attached.as_ref()?.mem.as_ref(), self.chatbox?)
+        let conn = self.attached.as_ref()?;
+        read_current_tab(conn.mem.as_ref(), self.chatbox?, conn.cur_tab)
     }
 
     /// 遊戲聊天輸入框目前是否開啟；未連上或讀取失敗一律視為關閉。
@@ -713,6 +717,7 @@ impl WizChatReader {
             arena: None,
             export: 0,
             ring: 0,
+            cur_tab: 0,
         });
         let waited = match self.attach() {
             Ok(waited) => waited,
@@ -765,14 +770,15 @@ impl WizChatReader {
             let lea_disp = i32::from_le_bytes(addline.original[4..].try_into().expect("4 bytes"));
             log(format!(
                 "[reader] hook sites located in {}ms (slot={}, pid={}, root_jump={:#x}, \
-                 root_base={}, addline_jump={:#x}, pushes={}, lea_disp={lea_disp})",
+                 root_base={}, addline_jump={:#x}, pushes={}, lea_disp={lea_disp}, cur_tab={:#x})",
                 ((self.clock.now)() - started).as_millis(),
                 self.slot,
                 self.pid,
                 root.jump.wrapping_sub(base).wrapping_add(IMAGE_BASE),
                 reg_name(root.base),
                 addline.jump.wrapping_sub(base).wrapping_add(IMAGE_BASE),
-                addline.pushes
+                addline.pushes,
+                addline.cur_tab_offset
             ));
         }
         let arena = match StubArena::install(mem) {
@@ -787,6 +793,7 @@ impl WizChatReader {
                 return Err(err.into());
             }
         };
+        conn.cur_tab = addline.cur_tab_offset;
         let arena = conn.arena.insert(arena);
         conn.export = RootWindowHook::install(conn.mem.as_ref(), arena, &root)?.export_addr();
         self.save_hook_state();

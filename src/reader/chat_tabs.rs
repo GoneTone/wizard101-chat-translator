@@ -7,8 +7,6 @@ use crate::game::memory::{MemError, ProcessMemory, decode_utf16le};
 
 /// 聊天框控件的名稱。
 pub const CHATBOX_WINDOW: &str = "WizardChatBox";
-/// 聊天框內「目前分頁編號」的偏移。
-pub const CUR_TAB_OFFSET: u64 = 0x7A8;
 /// 分頁按鈕內文字（`std::wstring`）的偏移。
 pub const LABEL_OFFSET: u64 = 0x2E8;
 /// wchar_t 內嵌最多 7 字；capacity 達 8 時 +0 是堆積指標。
@@ -65,9 +63,9 @@ fn is_tab_id(tab: i32) -> bool {
     TAB_BUTTONS.iter().any(|&(_, id)| id == tab)
 }
 
-/// 只讀目前分頁編號（一次記憶體讀取）；讀不到或超出範圍回 None。
-pub fn read_current_tab(mem: &dyn ProcessMemory, chatbox: u64) -> Option<i32> {
-    let current = mem.read_i32(chatbox.wrapping_add(CUR_TAB_OFFSET)).ok()?;
+/// 只讀目前分頁編號（一次記憶體讀取）；讀不到或超出範圍回 None。`cur_tab_offset` 取自 AddLine。
+pub fn read_current_tab(mem: &dyn ProcessMemory, chatbox: u64, cur_tab_offset: u64) -> Option<i32> {
+    let current = mem.read_i32(chatbox.wrapping_add(cur_tab_offset)).ok()?;
     is_tab_id(current).then_some(current)
 }
 
@@ -130,9 +128,10 @@ pub fn find_tab_buttons(
 pub fn read_tab_state(
     mem: &dyn ProcessMemory,
     chatbox: u64,
+    cur_tab_offset: u64,
     buttons: &[(i32, Window)],
 ) -> Result<TabState, TabError> {
-    let current = mem.read_i32(chatbox.wrapping_add(CUR_TAB_OFFSET))?;
+    let current = mem.read_i32(chatbox.wrapping_add(cur_tab_offset))?;
     if !is_tab_id(current) {
         return Err(TabError::OutOfRange { current, chatbox });
     }
@@ -206,10 +205,10 @@ mod tests {
     #[test]
     fn current_tab_must_be_a_known_id() {
         let mem = FakeMemory::new();
-        mem.set_bytes(0x1000 + CUR_TAB_OFFSET, &4i32.to_le_bytes());
-        assert_eq!(read_current_tab(&mem, 0x1000), Some(4));
-        mem.set_bytes(0x1000 + CUR_TAB_OFFSET, &9i32.to_le_bytes());
-        assert_eq!(read_current_tab(&mem, 0x1000), None);
-        assert_eq!(read_current_tab(&mem, 0x2000), None);
+        mem.set_bytes(0x1000 + 0x7A8, &4i32.to_le_bytes());
+        assert_eq!(read_current_tab(&mem, 0x1000, 0x7A8), Some(4));
+        mem.set_bytes(0x1000 + 0x7A8, &9i32.to_le_bytes());
+        assert_eq!(read_current_tab(&mem, 0x1000, 0x7A8), None);
+        assert_eq!(read_current_tab(&mem, 0x2000, 0x7A8), None);
     }
 }

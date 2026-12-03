@@ -200,8 +200,8 @@ mod tests {
         assert!(win.flags(&mem).is_err());
         assert!(win.rect(&mem).is_err());
         assert!(mem.read_std_string(u64::MAX).is_err());
-        assert_eq!(read_current_tab(&mem, u64::MAX), None);
-        assert!(read_tab_state(&mem, u64::MAX, &[]).is_err());
+        assert_eq!(read_current_tab(&mem, u64::MAX, 0x7A8), None);
+        assert!(read_tab_state(&mem, u64::MAX, 0x7A8, &[]).is_err());
     }
 
     #[test]
