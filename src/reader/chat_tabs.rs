@@ -8,9 +8,9 @@ use crate::game::memory::{MemError, ProcessMemory, decode_utf16le};
 /// 聊天框控件的名稱。
 pub const CHATBOX_WINDOW: &str = "WizardChatBox";
 /// 聊天框內「目前分頁編號」的偏移。
-pub const CUR_TAB_OFFSET: u64 = 0x7A0;
+pub const CUR_TAB_OFFSET: u64 = 0x7A8;
 /// 分頁按鈕內文字（`std::wstring`）的偏移。
-pub const LABEL_OFFSET: u64 = 0x2E0;
+pub const LABEL_OFFSET: u64 = 0x2E8;
 /// wchar_t 內嵌最多 7 字；capacity 達 8 時 +0 是堆積指標。
 pub const SSO_CAPACITY: u64 = 8;
 /// 按鈕文字的長度上限；超過視為讀到垃圾。
