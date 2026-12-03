@@ -538,7 +538,7 @@ impl WizChatReader {
                     self.reject_tab_layout(detail);
                 } else {
                     log(format!(
-                        "[reader] chat tab layout check failed once, rechecking next poll                          (slot={}, pid={}): {detail}",
+                        "[reader] chat tab layout check failed once, rechecking next poll (slot={}, pid={}): {detail}",
                         self.slot, self.pid
                     ));
                 }
