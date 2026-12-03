@@ -9,6 +9,7 @@ use eframe::egui::{
 use super::launch_list::{LaunchList, SelectAll};
 use super::patch_card::{PatchBoard, board_card};
 use super::release_card::{FOOTER_MARGIN, HEADER_MARGIN, LIST_PADDING};
+use super::server_card::server_card;
 use super::theme::{self, icon};
 use super::widgets::{
     CardHint, glyph, hint, list_card, primary_button, right_aligned, scroll_page, secondary_button,
@@ -129,11 +130,13 @@ pub(super) fn account_badges(account: &Account, running: bool) -> Vec<String> {
     badges
 }
 
-/// 畫一幀；`patch` 是各安裝的更新狀態，`auto_close` 是「啟動後自動關閉」的勾選，改了就回 `AutoCloseChanged`。
+/// 畫一幀；`patch` 是各安裝的更新狀態，`login_refused` 是登入伺服器拒絕連線的原因，
+/// `auto_close` 是「啟動後自動關閉」的勾選，改了就回 `AutoCloseChanged`。
 pub fn show(
     ui: &mut Ui,
     list: &mut LaunchList,
     patch: &PatchBoard,
+    login_refused: Option<&str>,
     auto_close: &mut bool,
 ) -> Vec<LaunchAction> {
     let mut actions = Vec::new();
@@ -156,6 +159,9 @@ pub fn show(
         // 放在最上面：帳號一多，放清單底下要捲到底才看得到
         if list.accounts().iter().any(|a| a.kind == AccountKind::Steam) {
             hint(ui, &t("launch.steam_limit", &[]), theme::TEXT_SECONDARY);
+        }
+        if let Some(error) = login_refused {
+            server_card(ui, error);
         }
         board_card(ui, patch);
         for account in list.accounts().to_vec() {

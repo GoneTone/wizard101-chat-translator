@@ -454,6 +454,7 @@
   "launch.opened": "已啟動",
   "launch.already_running": "已在執行",
   "launch.not_started": "未啟動",
+  "launch.server_title": "遊戲伺服器",
   "patch.install_official": "官網版",
   "patch.install_steam": "Steam 版",
   "patch.connecting": "正在連線更新伺服器…",

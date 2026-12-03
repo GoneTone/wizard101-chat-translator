@@ -166,6 +166,7 @@ impl LaunchHost {
         let Self {
             list,
             patch,
+            login_refused,
             auto_close,
             win,
             ..
@@ -173,7 +174,7 @@ impl LaunchHost {
         let mut closing = false;
         let actions = win.show(ctx, known, |ui, close| {
             closing |= close;
-            launch_window::show(ui, list, patch, auto_close)
+            launch_window::show(ui, list, patch, login_refused.as_deref(), auto_close)
         });
         if closing {
             self.close();
