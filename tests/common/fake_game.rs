@@ -14,6 +14,9 @@ pub const BASE: u64 = 0x1_4000_0000;
 /// 聊天環形緩衝的配置大小。
 pub const RING_SIZE: usize = 0x80040;
 
+/// 假 AddLine 裡 `cmp` 帶的目前分頁偏移。
+pub const CUR_TAB: u64 = 0x7A8;
+
 /// 新版 root window 跳轉點附近的位元組（base 為 r13）。
 pub const ROOT_NEW_BUILD: &str = "498b8dd8000000488b01498b95c8000000ff507084db";
 
@@ -36,6 +39,7 @@ pub const ADDLINE_NEW_BUILD: &str = concat!(
     "4883ee05",
     "48c1e605",
     "4803b148080000",
+    "443bbfa8070000",
 );
 
 /// 在 `addr` 放 root window 跳轉點的位元組，回傳整段內容。
@@ -45,7 +49,7 @@ pub fn place_root_window(mem: &FakeMemory, addr: u64, hex: &str) -> Vec<u8> {
 
 /// 在 `addr`（函式開頭）放 AddLine 的位元組，回傳整段內容。
 pub fn place_addline(mem: &FakeMemory, addr: u64, hex: &str) -> Vec<u8> {
-    place(mem, addr, hex, 0x80)
+    place(mem, addr, hex, 0x1000)
 }
 
 /// 在模組裡加一個可掃描區段並放入位元組（不足 `size` 補 `CC`），回傳整段內容。

@@ -32,6 +32,9 @@ pub const ANCHOR_PATTERN: &str = concat!(
 /// 解析函式開頭所需讀取的位元組數。
 pub const PROLOGUE_READ: usize = 48;
 
+/// 找目前分頁 `cmp` 時讀取的函式本體上限。
+pub const BODY_READ: usize = 0x1000;
+
 /// 定位並解碼後的跳轉點。
 pub struct AddLineSite {
     /// 跳轉點位址（被覆寫的 `lea rbp,[rsp-disp32]` 起點）。
@@ -40,6 +43,35 @@ pub struct AddLineSite {
     pub pushes: u8,
     /// 被覆寫的 8 bytes 原指令。
     pub original: [u8; 8],
+    /// ChatBox 內「目前分頁編號」的偏移。
+    pub cur_tab_offset: u64,
+}
+
+/// 從 AddLine 本體（到第一組 `CC CC` 填充為止）取唯一一條 `cmp r32,[r64+disp32]` 的位移，即目前分頁偏移。
+///
+/// 零條或多條都回錯誤；SIB 定址的不算（disp32 不在固定位置）。
+pub fn decode_cur_tab_offset(body: &[u8]) -> Result<u64, String> {
+    let end = body
+        .windows(2)
+        .position(|w| w == [0xCC, 0xCC])
+        .unwrap_or(body.len());
+    let body = &body[..end];
+    let hits: Vec<(usize, u64)> = (0..body.len())
+        .filter_map(|at| match body[at..] {
+            [0x3B, modrm @ 0x80..=0xBF, a, b, c, d, ..] if modrm & 7 != 4 => {
+                Some((at, u64::from(u32::from_le_bytes([a, b, c, d]))))
+            }
+            _ => None,
+        })
+        .collect();
+    match hits[..] {
+        [(_, disp)] => Ok(disp),
+        _ => Err(format!(
+            "expected one current-tab cmp in {end:#x} bytes, found {} at {:x?}",
+            hits.len(),
+            hits.iter().map(|&(at, _)| at).collect::<Vec<_>>()
+        )),
+    }
 }
 
 /// 解析函式開頭，回傳（push 數, `lea` 在 bytes 內的位移）；`lea` 之前出現其他指令就回錯誤。
@@ -92,10 +124,13 @@ pub fn locate(mem: &dyn ProcessMemory) -> Result<AddLineSite, HookError> {
             hex(&bytes)
         ))
     })?;
+    let cur_tab_offset = decode_cur_tab_offset(&mem.read(addr, BODY_READ)?)
+        .map_err(|why| HookError::Mismatch(format!("AddLine at {addr:#x}: {why}")))?;
     Ok(AddLineSite {
         jump: addr + lea as u64,
         pushes,
         original: bytes[lea..lea + 8].try_into().expect("slice of 8"),
+        cur_tab_offset,
     })
 }
 
@@ -403,12 +438,12 @@ mod tests {
             MODULE,
             Region {
                 base: base & !0xF,
-                size: 0x100,
+                size: BODY_READ + 0x10,
                 protect: PAGE_EXECUTE_READ,
                 state: MEM_COMMIT,
             },
         );
-        mem.set_bytes(base & !0xF, &[0; 0x100]);
+        mem.set_bytes(base & !0xF, &[0; BODY_READ + 0x10]);
         mem.set_bytes(base, bytes);
         mem
     }
@@ -455,6 +490,7 @@ mod tests {
             jump: 0,
             pushes: 7,
             original: unhex("488dac24e0feffff").try_into().unwrap(),
+            cur_tab_offset: 0,
         };
         let stub = stub_for(0x3000_0000, &site);
         assert_eq!(&stub[..8], &site.original);
@@ -469,13 +505,13 @@ mod tests {
 
     #[test]
     fn locate_rejects_unaligned_match() {
-        let mem = memory_with(0x1_4075_8CF8, &unhex(NEW_BUILD));
+        let mem = memory_with(0x1_4075_8CF8, &body_with(&[CUR_TAB_CMP]));
         let Err(HookError::Mismatch(msg)) = locate(&mem) else {
             panic!("expected Mismatch");
         };
         assert!(msg.contains("not 16-byte aligned"), "{msg}");
         assert!(
-            msg.contains("0x140758cf8") && msg.contains(&NEW_BUILD[..2 * PROLOGUE_READ]),
+            msg.contains("0x140758cf8") && msg.contains(&V1_620_BUILD[..2 * PROLOGUE_READ]),
             "{msg}"
         );
     }
@@ -499,15 +535,66 @@ mod tests {
             jump: 0,
             pushes: 9,
             original: unhex("488dac24e0feffff").try_into().unwrap(),
+            cur_tab_offset: 0,
         };
         stub_for(0x3000_0000, &site);
     }
 
     #[test]
     fn locate_returns_lea_address_and_pushes() {
-        let mem = memory_with(0x1_4075_8CF0, &unhex(NEW_BUILD));
+        let mem = memory_with(0x1_4075_8CF0, &body_with(&[CUR_TAB_CMP]));
         let site = locate(&mem).unwrap();
         assert_eq!((site.jump, site.pushes), (0x1_4075_8D00, 7));
         assert_eq!(site.original.to_vec(), unhex("488dac24e0feffff"));
+        assert_eq!(site.cur_tab_offset, 0x7A8);
+    }
+
+    #[test]
+    fn locate_rejects_a_body_without_the_tab_cmp() {
+        let mem = memory_with(0x1_4075_8CF0, &body_with(&[]));
+        let Err(HookError::Mismatch(msg)) = locate(&mem) else {
+            panic!("expected Mismatch");
+        };
+        assert!(msg.contains("0x140758cf0"), "{msg}");
+    }
+
+    /// 1.620 的 cmp r15d,[rdi+0x7A8]。
+    const CUR_TAB_CMP: &str = "443bbfa8070000";
+
+    /// 1.620 開頭樣本，後接各條 cmp（前有填充、後有 jne）與結尾填充；填充之後的不算。
+    fn body_with(cmps: &[&str]) -> Vec<u8> {
+        let mut body = unhex(V1_620_BUILD);
+        for cmp in cmps {
+            body.extend([0x90; 16]);
+            body.extend(unhex(cmp));
+            body.extend([0x75, 0x31]);
+        }
+        body.extend([0xCC, 0xCC]);
+        body.extend(unhex("443bbf10080000"));
+        body
+    }
+
+    #[test]
+    fn cur_tab_offset_comes_from_the_only_cmp() {
+        assert_eq!(decode_cur_tab_offset(&body_with(&[CUR_TAB_CMP])), Ok(0x7A8));
+    }
+
+    #[test]
+    fn cur_tab_offset_rejects_zero_or_many() {
+        assert!(decode_cur_tab_offset(&body_with(&[])).is_err());
+        let two = decode_cur_tab_offset(&body_with(&[CUR_TAB_CMP, "3b81b0070000"]));
+        assert!(
+            two.as_ref().is_err_and(|why| why.contains("found 2")),
+            "{two:?}"
+        );
+    }
+
+    #[test]
+    fn cur_tab_offset_skips_sib_operands() {
+        // cmp eax,[rsp+0x7A0] 帶 SIB，disp32 不在固定位置
+        assert_eq!(
+            decode_cur_tab_offset(&body_with(&["3b8424a0070000", CUR_TAB_CMP])),
+            Ok(0x7A8)
+        );
     }
 }
