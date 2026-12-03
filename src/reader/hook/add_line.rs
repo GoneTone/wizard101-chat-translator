@@ -25,7 +25,8 @@ pub const ANCHOR_PATTERN: &str = concat!(
     r"(?:[\x40\x41]?[\x50-\x57]){1,8}",
     r"\x48\x8D\xAC\x24....",
     r".{0,96}?\x83[\xF8-\xFF]\x05\x7C",
-    r".{0,40}?\x48\x08\x00\x00",
+    // 聊天行緩衝的欄位位移會隨改版挪動（1.620 起 0x848 → 0x850），只認 add／mov r64,[r64+0x8xx] 的形狀。
+    r".{0,40}?\x48[\x03\x8B][\x80-\xBF].\x08\x00\x00",
 );
 
 /// 解析函式開頭所需讀取的位元組數。
@@ -355,6 +356,25 @@ mod tests {
         "48c1e605",
         "4803b148080000",
     );
+    const V1_620_BUILD: &str = concat!(
+        "48895c2420",
+        "5556574154415541564157",
+        "488dac24e0feffff",
+        "4881ec20020000",
+        "488b05f2a0c302",
+        "4833c4",
+        "48898518010000",
+        "4489442458",
+        "48895588",
+        "488bf9",
+        "48895590",
+        "4183f805",
+        "7c14",
+        "4963f0",
+        "4883ee05",
+        "48c1e605",
+        "4803b150080000",
+    );
     const NOV12_BUILD: &str = concat!(
         "40555657415441554156415748",
         "8dac24d0feffff",
@@ -394,9 +414,9 @@ mod tests {
     }
 
     #[test]
-    fn pattern_matches_both_builds_from_function_start() {
+    fn pattern_matches_every_build_from_function_start() {
         let re = pattern::compile(ANCHOR_PATTERN).unwrap();
-        for hex in [NEW_BUILD, NOV12_BUILD] {
+        for hex in [NEW_BUILD, V1_620_BUILD, NOV12_BUILD] {
             let bytes = [&[0xCC; 16][..], &unhex(hex)].concat();
             assert_eq!(re.find(&bytes).unwrap().start(), 16, "{hex}");
         }
