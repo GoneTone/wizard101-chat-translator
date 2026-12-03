@@ -1462,7 +1462,11 @@ fn tab_mismatch(g: &Game, slot: u32) -> String {
     assert!(!r.anchored());
     assert_eq!(g.mem.ops()[before..], g.restore_ops(true)[..]);
     assert_eq!(
-        logged(slot, "[reader] chat tab layout does not fit this game build").len(),
+        logged(
+            slot,
+            "[reader] chat tab layout does not fit this game build"
+        )
+        .len(),
         1
     );
     let err = r.read_new().unwrap_err();
