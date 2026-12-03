@@ -454,6 +454,7 @@
   "launch.opened": "已启动",
   "launch.already_running": "已在运行",
   "launch.not_started": "未启动",
+  "launch.server_title": "游戏服务器",
   "patch.install_official": "官网版",
   "patch.install_steam": "Steam 版",
   "patch.connecting": "正在连接更新服务器…",
