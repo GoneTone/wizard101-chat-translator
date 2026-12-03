@@ -64,6 +64,7 @@ fn rejected(raw: &str) -> LaunchStatus {
 struct Window {
     list: LaunchList,
     patch: PatchBoard,
+    login_refused: Option<String>,
     auto_close: bool,
     actions: Vec<LaunchAction>,
 }
@@ -80,6 +81,7 @@ fn window_sized(
     let window = Window {
         list,
         patch: PatchBoard::default(),
+        login_refused: None,
         auto_close: true,
         actions: Vec::new(),
     };
@@ -87,7 +89,13 @@ fn window_sized(
         size,
         "en-US",
         |ui, w: &mut Window| {
-            let actions = launch_window::show(ui, &mut w.list, &w.patch, &mut w.auto_close);
+            let actions = launch_window::show(
+                ui,
+                &mut w.list,
+                &w.patch,
+                w.login_refused.as_deref(),
+                &mut w.auto_close,
+            );
             w.actions.extend(actions);
         },
         window,
@@ -366,6 +374,68 @@ fn the_patch_card_scrolls_with_the_list_at_min_size() {
     );
     click(&mut h, Role::Button, &open_count(1));
     assert_eq!(h.state().actions, [LaunchAction::Launch(ids(&["c"]))]);
+}
+
+/// 登入伺服器拒絕連線：原因只在遊戲伺服器卡片顯示一次，帳號列是「未啟動」且可重試。
+#[test]
+fn a_refused_login_shows_the_server_card_once_and_rows_not_started() {
+    let mut h = window(three(), &["a", "b"], &[]);
+    h.state_mut().login_refused = Some("os error 10061".into());
+    for id in ["a", "b"] {
+        h.state_mut()
+            .list
+            .set_status(id, LaunchStatus::Failed(Failure::LoginRefused));
+    }
+    run(&mut h);
+    let text = t("launch.failed_connect", &[("error", "os error 10061")]);
+    assert_eq!(h.query_all_by_label(&text).count(), 1);
+    h.get_by_label(&tr("launch.server_title"));
+    assert_eq!(h.query_all_by_label(&tr("launch.not_started")).count(), 2);
+    assert!(!launch_disabled(&h, 0), "a blocked row can be retried");
+}
+
+/// 登入伺服器恢復回應後卡片收起。
+#[test]
+fn the_server_card_hides_when_the_login_server_answers() {
+    let mut h = window(three(), &[], &[]);
+    h.state_mut().login_refused = Some("x".into());
+    run(&mut h);
+    h.get_by_label(&tr("launch.server_title"));
+    h.state_mut().login_refused = None;
+    run(&mut h);
+    assert!(!has_label(&h, &tr("launch.server_title")));
+}
+
+/// 最小視窗下很長的系統錯誤在卡片內換行，帳號清單照常捲到最後一個。
+#[test]
+fn a_long_refusal_wraps_inside_the_server_card() {
+    let size = theme::LAUNCH_MIN_SIZE;
+    let mut h = window_sized(size, three(), &[], &[]);
+    let error = "由於目標電腦拒絕連線，無法連線。 (os error 10061) ".repeat(4);
+    h.state_mut().login_refused = Some(error.clone());
+    run(&mut h);
+    let text = t("launch.failed_connect", &[("error", &error)]);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let body = h.get_by_label(&text).rect();
+    assert!(window.x_range().contains(body.max.x), "{body:?}");
+    let header = h
+        .get_by_role_and_label(Role::CheckBox, &tr("launch.select_all"))
+        .rect();
+    let open = h.get_by_role_and_label(Role::Button, &open_count(0)).rect();
+    h.hover_at(body.center());
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Page,
+        delta: egui::vec2(0.0, -10.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    });
+    run(&mut h);
+    let last = h.get_by_role_and_label(Role::CheckBox, "Carol").rect();
+    assert!(
+        last.max.y <= open.min.y && last.min.y >= header.max.y,
+        "{last:?}"
+    );
 }
 
 #[test]

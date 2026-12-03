@@ -27,6 +27,7 @@ mod release_card;
 pub mod release_links;
 pub mod release_notes_window;
 pub mod release_table;
+mod server_card;
 pub mod service_draft;
 pub mod service_form;
 pub mod service_list;

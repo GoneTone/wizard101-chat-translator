@@ -415,7 +415,13 @@ fn launch_states(language: &'static str, size: Vec2, tag: &str) {
         account("d", "dave", AccountKind::Steam),
         account("e", "erin", AccountKind::Official),
     ];
-    for name in ["empty", "list", "updating", "steam_outdated"] {
+    for name in [
+        "empty",
+        "list",
+        "updating",
+        "steam_outdated",
+        "login_refused",
+    ] {
         i18n::set_language(language);
         let accounts = if name == "empty" {
             Vec::new()
@@ -425,6 +431,7 @@ fn launch_states(language: &'static str, size: Vec2, tag: &str) {
         let mut list = LaunchList::new(accounts, &["c".into(), "d".into(), "e".into()]);
         list.set_running(vec!["alice".into()]);
         let mut patch = PatchBoard::default();
+        let mut login_refused = None;
         let now = Instant::now();
         match name {
             "updating" => {
@@ -448,6 +455,13 @@ fn launch_states(language: &'static str, size: Vec2, tag: &str) {
                 };
                 patch.apply(InstallSource::Steam, Some(checking), now);
             }
+            "login_refused" => {
+                for id in ["b", "c", "d", "e"] {
+                    list.set_status(id, LaunchStatus::Failed(Failure::LoginRefused));
+                }
+                login_refused =
+                    Some("由於目標電腦拒絕連線，無法連線。 (os error 10061)".to_owned());
+            }
             "steam_outdated" => {
                 list.set_status("b", LaunchStatus::Failed(Failure::Patch));
                 list.set_status("c", LaunchStatus::Opened);
@@ -470,11 +484,11 @@ fn launch_states(language: &'static str, size: Vec2, tag: &str) {
             Harness::builder().wgpu(),
             size,
             language,
-            |ui: &mut Ui, s: &mut (LaunchList, PatchBoard, bool)| {
+            |ui: &mut Ui, s: &mut (LaunchList, PatchBoard, Option<String>, bool)| {
                 paint_window_bg(ui);
-                let _ = launch_window::show(ui, &mut s.0, &s.1, &mut s.2);
+                let _ = launch_window::show(ui, &mut s.0, &s.1, s.2.as_deref(), &mut s.3);
             },
-            (list, patch, true),
+            (list, patch, login_refused, true),
         );
         save(&mut h, &format!("launch_{tag}_{name}"));
     }

@@ -28,6 +28,8 @@ pub struct LaunchHost {
     list: LaunchList,
     /// 各安裝的更新狀態；關窗也保留，重開照常顯示。
     patch: PatchBoard,
+    /// 登入伺服器拒絕連線時的系統錯誤原文；關窗也保留。
+    login_refused: Option<String>,
     /// 從視窗啟動帳號後要不要自動關窗（設定的 `launch_auto_close`）。
     auto_close: bool,
     open: bool,
@@ -39,6 +41,7 @@ impl Default for LaunchHost {
         Self {
             list: LaunchList::default(),
             patch: PatchBoard::default(),
+            login_refused: None,
             auto_close: true,
             open: false,
             win: HostedWindow::new(LAUNCH),
@@ -140,6 +143,16 @@ impl LaunchHost {
         &self.patch
     }
 
+    /// 登入伺服器的探測結果；`None` 是正常（收起卡片）。
+    pub fn set_login_refused(&mut self, refused: Option<String>) {
+        self.login_refused = refused;
+    }
+
+    /// 登入伺服器拒絕連線時的系統錯誤原文。
+    pub fn login_refused(&self) -> Option<&str> {
+        self.login_refused.as_deref()
+    }
+
     /// 某份安裝的更新狀態有變；`None` 是收起。
     pub fn set_patch_status(&mut self, source: InstallSource, status: Option<PatchStatus>) {
         self.patch.apply(source, status, Instant::now());
@@ -153,6 +166,7 @@ impl LaunchHost {
         let Self {
             list,
             patch,
+            login_refused,
             auto_close,
             win,
             ..
@@ -160,7 +174,7 @@ impl LaunchHost {
         let mut closing = false;
         let actions = win.show(ctx, known, |ui, close| {
             closing |= close;
-            launch_window::show(ui, list, patch, auto_close)
+            launch_window::show(ui, list, patch, login_refused.as_deref(), auto_close)
         });
         if closing {
             self.close();

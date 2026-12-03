@@ -41,7 +41,7 @@ use crate::launcher::accounts::{
 use crate::launcher::install::{detect_installs, installs_with};
 use crate::launcher::launch::LaunchError;
 use crate::launcher::orchestrate::{
-    Failure, LaunchStatus, PatchGate, PatchSink, StatusSink, SystemDeps, launch_accounts,
+    Failure, LaunchStatus, LoginSink, PatchGate, PatchSink, StatusSink, SystemDeps, launch_accounts,
 };
 use crate::launcher::running::running_accounts;
 use crate::local::engine::RELEASES_API;
@@ -639,6 +639,7 @@ fn launch(
             installs,
             on_status: status_sink(ui.clone(), Arc::clone(&in_flight), settings, path),
             on_patch: patch_sink(ui.clone()),
+            on_login: login_sink(ui.clone()),
             patch_gate,
         };
         let outcome = AssertUnwindSafe(launch_accounts(&accounts, &deps))
@@ -735,6 +736,10 @@ fn patch_sink(ui: UiPoster) -> PatchSink {
             status: status.cloned(),
         })
     })
+}
+
+fn login_sink(ui: UiPoster) -> LoginSink {
+    Box::new(move |refused| ui.post(UiEvent::LoginRefused(refused.map(str::to_owned))))
 }
 
 fn release(in_flight: &Mutex<HashSet<String>>, accounts: &[Account]) {

@@ -98,6 +98,8 @@ pub enum UiEvent {
         source: InstallSource,
         status: Option<PatchStatus>,
     },
+    /// 登入伺服器的探測結果；`None` 是正常。
+    LoginRefused(Option<String>),
     /// 重新掃描到的執行中帳號名稱。
     RunningAccounts(Vec<String>),
     /// 結束程式。

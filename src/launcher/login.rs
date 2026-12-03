@@ -4,19 +4,19 @@
 //! 流程：伺服器先送 SESSION_OFFER → 回 SESSION_ACCEPT → 送 MSG_USER_AUTHEN_V3 →
 //! 等 MSG_USER_AUTHEN_RSP。帳密與 ck2 都以 offer 的 sid／時間為金鑰的 Twofish 串流加密。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use regex::bytes::Regex;
 use sha2::{Digest, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use twofish::Twofish;
 use twofish::cipher::{Block, BlockCipherEncrypt, KeyInit};
 
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
+use super::connect::connect_any;
 use super::wire::{
     self, MAX_RESPONSE_FRAMES, MESSAGE_PREFIX, Offer, WireError, u16_at, u32_at, u64_at,
 };
@@ -27,6 +27,8 @@ use crate::util::{hex, random_u64, unhex};
 
 const LOGIN_ADDR: &str = "login.us.wizard101.com:12000";
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// 啟動前探測登入伺服器的上限；逾時不擋啟動。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const LOGIN_SERVICE: u8 = 7;
 const MSG_USER_AUTHEN_RSP: u8 = 14;
@@ -285,9 +287,9 @@ pub async fn sign_in(
     steam: Option<&SteamTicket>,
 ) -> Result<LoginOutcome, LoginError> {
     let run = async {
-        let stream = TcpStream::connect(LOGIN_ADDR).await.map_err(|e| {
-            log(format!("[login] connect {LOGIN_ADDR} failed: {e}"));
-            LoginError::Connect(e.to_string())
+        let stream = connect_any(LOGIN_ADDR, None).await.map_err(|e| {
+            log(format!("[login] connect {LOGIN_ADDR} failed: {}", e.error));
+            LoginError::Connect(e.error.to_string())
         })?;
         sign_in_on(stream, account, password, machine, adapter_mac(), steam).await
     };
@@ -301,6 +303,43 @@ pub async fn sign_in(
         log(format!("[login] sign-in failed: {e:?}"));
     }
     result
+}
+
+/// 啟動前探測登入伺服器：解析出的位址全部拒絕連線時回系統錯誤原文；連得上、逾時或其他錯誤回 `None`。
+pub async fn login_refused() -> Option<String> {
+    let started = Instant::now();
+    // 每個位址各自 5 秒；外層多留一倍給 DNS 解析
+    let probe = connect_any(LOGIN_ADDR, Some(PROBE_TIMEOUT));
+    let (refused, detail) = match tokio::time::timeout(PROBE_TIMEOUT * 2, probe).await {
+        Ok(Ok(stream)) => {
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            (None, format!(" connected={peer}"))
+        }
+        Ok(Err(e)) => {
+            let results: Vec<String> = e
+                .failures
+                .iter()
+                .map(|(addr, kind)| format!("{addr}={kind:?}"))
+                .collect();
+            let detail = format!(
+                " addrs={} results=[{}] error={}",
+                e.failures.len(),
+                results.join(","),
+                e.error
+            );
+            (e.all_refused.then(|| e.error.to_string()), detail)
+        }
+        Err(_) => (None, " timed_out=true".to_owned()),
+    };
+    log(format!(
+        "[launch] login server probe: refused={} elapsed={}ms{detail}",
+        refused.is_some(),
+        started.elapsed().as_millis()
+    ));
+    refused
 }
 
 /// 登入結果換成帳號類型：成功是官網帳號，平台不符代表 Steam 帳號，其餘錯誤原樣回傳。

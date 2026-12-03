@@ -454,6 +454,7 @@
   "launch.opened": "Launched",
   "launch.already_running": "Already running",
   "launch.not_started": "Not launched",
+  "launch.server_title": "Game server",
   "patch.install_official": "Official site version",
   "patch.install_steam": "Steam version",
   "patch.connecting": "Connecting to the update server…",
