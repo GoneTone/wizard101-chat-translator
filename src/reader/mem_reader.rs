@@ -204,6 +204,8 @@ pub struct WizChatReader {
     no_chatbox: Vec<u64>,
     /// 分頁按鈕對不上這版遊戲的（PID, 說明）：同一程序不再掛入，直接回報不相容。
     tab_mismatch: Option<(u32, String)>,
+    /// 上一次找按鈕已經不合格：再不合格一次才判定不相容。
+    tab_layout_missed: bool,
 }
 
 impl Drop for WizChatReader {
@@ -247,6 +249,7 @@ impl WizChatReader {
             refound: false,
             no_chatbox: Vec::new(),
             tab_mismatch: None,
+            tab_layout_missed: false,
         }
     }
 
@@ -517,6 +520,7 @@ impl WizChatReader {
             self.refind_chatbox()?;
         }
         let Some(chatbox) = self.chatbox else {
+            self.tab_layout_missed = false;
             return Ok(None);
         };
         if self.buttons.is_none() {
@@ -529,9 +533,18 @@ impl WizChatReader {
                 label_header_mismatch(mem, &found)?
             };
             if let Some(detail) = mismatch {
-                self.reject_tab_layout(detail);
+                // 找聊天框與找按鈕是分開的走訪，單次不合格可能剛好撞上換區
+                if std::mem::replace(&mut self.tab_layout_missed, true) {
+                    self.reject_tab_layout(detail);
+                } else {
+                    log(format!(
+                        "[reader] chat tab layout check failed once, rechecking next poll                          (slot={}, pid={}): {detail}",
+                        self.slot, self.pid
+                    ));
+                }
                 return Ok(None);
             }
+            self.tab_layout_missed = false;
             self.buttons = Some(found);
         }
         let buttons = self.buttons.as_deref().unwrap_or_default();
@@ -953,6 +966,7 @@ impl WizChatReader {
         self.buttons = None;
         self.foreign.clear();
         self.tabs_logged = None;
+        self.tab_layout_missed = false;
         self.held = (0, 0);
     }
 

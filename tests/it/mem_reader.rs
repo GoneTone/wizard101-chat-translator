@@ -1457,6 +1457,8 @@ fn missing_chatbox_is_not_a_tab_mismatch() {
 /// 觸發分頁按鈕不相容，回傳 read_new 的訊息；斷言 hook 已拆、log 有記。
 fn tab_mismatch(g: &Game, slot: u32) -> String {
     let mut r = g.connected(slot);
+    assert_eq!(r.tab_state(), None);
+    assert!(r.anchored(), "one miss may be a zone change mid-walk");
     let before = g.mem.ops().len();
     assert_eq!(r.tab_state(), None);
     assert!(!r.anchored());
@@ -1475,6 +1477,18 @@ fn tab_mismatch(g: &Game, slot: u32) -> String {
     };
     assert!(msg.contains("does not fit this game build"), "{msg}");
     msg
+}
+
+#[test]
+fn a_transient_tab_layout_miss_is_not_a_mismatch() {
+    let g = Game::new();
+    g.mem.set_bytes(BOX + CUR_TAB, &0i32.to_le_bytes());
+    let mut r = g.connected(324);
+    assert_eq!(r.tab_state(), None);
+    put_buttons(&g, &[("MainFilterButton", "主要的")], &[]);
+    assert!(r.tab_state().is_some());
+    assert!(r.anchored());
+    assert!(logged(324, "does not fit this game build").is_empty());
 }
 
 #[test]
@@ -1497,6 +1511,7 @@ fn chatbox_without_tab_buttons_is_a_version_mismatch() {
 fn tab_mismatch_is_not_rehooked_on_the_same_process() {
     let g = Game::new();
     let mut r = g.connected(323);
+    assert_eq!(r.tab_state(), None);
     assert_eq!(r.tab_state(), None);
     let ops = g.mem.ops().len();
     for _ in 0..2 {

@@ -33,7 +33,7 @@ pub const ANCHOR_PATTERN: &str = concat!(
 pub const PROLOGUE_READ: usize = 48;
 
 /// 找目前分頁 `cmp` 時讀取的函式本體上限。
-pub const BODY_READ: usize = 0x1000;
+pub const BODY_READ: usize = 0x2000;
 
 /// 定位並解碼後的跳轉點。
 pub struct AddLineSite {
@@ -49,7 +49,7 @@ pub struct AddLineSite {
 
 /// 從 AddLine 本體（到第一組 `CC CC` 填充為止）取唯一一條 `cmp r32,[r64+disp32]` 的位移，即目前分頁偏移。
 ///
-/// 零條或多條都回錯誤；SIB 定址的不算（disp32 不在固定位置）。
+/// 零條或多條都回錯誤；SIB 定址（disp32 不在固定位置）與位移 ≥ 0x10000（錯位讀到的雜訊，不可能是欄位）的不算。
 pub fn decode_cur_tab_offset(body: &[u8]) -> Result<u64, String> {
     let end = body
         .windows(2)
@@ -58,8 +58,8 @@ pub fn decode_cur_tab_offset(body: &[u8]) -> Result<u64, String> {
     let body = &body[..end];
     let hits: Vec<(usize, u64)> = (0..body.len())
         .filter_map(|at| match body[at..] {
-            [0x3B, modrm @ 0x80..=0xBF, a, b, c, d, ..] if modrm & 7 != 4 => {
-                Some((at, u64::from(u32::from_le_bytes([a, b, c, d]))))
+            [0x3B, modrm @ 0x80..=0xBF, a, b, 0, 0, ..] if modrm & 7 != 4 => {
+                Some((at, u64::from(u16::from_le_bytes([a, b]))))
             }
             _ => None,
         })
@@ -586,6 +586,15 @@ mod tests {
         assert!(
             two.as_ref().is_err_and(|why| why.contains("found 2")),
             "{two:?}"
+        );
+    }
+
+    #[test]
+    fn cur_tab_offset_ignores_displacements_too_large_for_a_field() {
+        // 錯位讀到的 3B 9D 加上 call 的 rel32 之類，位移大到不可能是欄位
+        assert_eq!(
+            decode_cur_tab_offset(&body_with(&["3b9d78563412", CUR_TAB_CMP])),
+            Ok(0x7A8)
         );
     }
 

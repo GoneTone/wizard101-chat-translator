@@ -4,7 +4,9 @@
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_EXECUTE_READ};
 use wizard101_chat_translator::game::memory::{FakeMemory, ProcessMemory, Region};
 use wizard101_chat_translator::reader::chat_tabs::LABEL_OFFSET;
-use wizard101_chat_translator::reader::hook::add_line::{DATA_OFF, HEADER, SLOT_SIZE, SLOTS};
+use wizard101_chat_translator::reader::hook::add_line::{
+    BODY_READ, DATA_OFF, HEADER, SLOT_SIZE, SLOTS,
+};
 use wizard101_chat_translator::reader::hook::cave::MODULE;
 use wizard101_chat_translator::util::unhex;
 
@@ -49,7 +51,7 @@ pub fn place_root_window(mem: &FakeMemory, addr: u64, hex: &str) -> Vec<u8> {
 
 /// 在 `addr`（函式開頭）放 AddLine 的位元組，回傳整段內容。
 pub fn place_addline(mem: &FakeMemory, addr: u64, hex: &str) -> Vec<u8> {
-    place(mem, addr, hex, 0x1000)
+    place(mem, addr, hex, BODY_READ)
 }
 
 /// 在模組裡加一個可掃描區段並放入位元組（不足 `size` 補 `CC`），回傳整段內容。
