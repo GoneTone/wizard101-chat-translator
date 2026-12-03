@@ -221,6 +221,8 @@ const RETRY_DELAYS: [Duration; 12] = {
         s(5),
     ]
 };
+/// 依檔頭逐元素更新的重試次數；再失敗就改抓整檔（同官方：前 7 次走檔頭，之後整檔）。
+const ELEMENT_RETRIES: usize = 6;
 /// 一般 wad 每個 Range 請求的上限；中斷時只重抓沒寫完的那段。
 const RANGE_CHUNK: u64 = 8 << 20;
 
@@ -787,12 +789,16 @@ async fn download<E: PatchEnv>(
         });
         let (mut retried, mut kept_best) = (0, 0);
         let mut resume = WadResume::default();
+        let mut by_elements = entry.by_elements() && {
+            let d = dest.clone();
+            blocking(move || Ok(wad::has_elements(&d))).await?
+        };
         let installed = loop {
             // 失敗那次已收到的位元組不算進進度
             done.store(finished, Ordering::Relaxed);
             let fetched = {
                 let fetch = async {
-                    if entry.by_elements() {
+                    if by_elements {
                         fetch_wad(env, &url, entry, &dest, &done, &mut resume).await
                     } else {
                         env.fetch(&url, &temp, &done, limit).await
@@ -814,12 +820,12 @@ async fn download<E: PatchEnv>(
                 Ok(()) if env.install_busy(root).await => Err(PatchFailure::GameOpen),
                 Ok(()) => {
                     let (e, t, d) = (entry.clone(), temp.clone(), dest.clone());
-                    blocking(move || install_file(&e, &t, &d)).await
+                    blocking(move || install_file(&e, &t, &d, by_elements)).await
                 }
                 Err(e) => Err(e),
             };
             if installed.is_err() {
-                let kept = if entry.by_elements() {
+                let kept = if by_elements {
                     resume.kept(&fetch::decoded_path(&dest))
                 } else {
                     fs::metadata(&temp).map_or(0, |m| m.len())
@@ -838,6 +844,14 @@ async fn download<E: PatchEnv>(
             }
             if !retry(&mut retried, &entry.src, &installed).await {
                 break installed;
+            }
+            if by_elements && retried > ELEMENT_RETRIES {
+                log(format!(
+                    "[patch] {}: element update failed {retried} times; downloading the whole file",
+                    entry.src
+                ));
+                fetch::remove_temps(&dest);
+                (by_elements, kept_best) = (false, 0);
             }
         };
         let stamp = installed.inspect_err(|e| {
@@ -1341,16 +1355,19 @@ mod tests {
     }
 
     const WAD_URL: &str = "http://files/Data/m.wad";
+    /// 放在最後、內容不變的元素，讓 wad 超過整檔下載的門檻（10 KiB），前面元素的位置不變。
+    const PAD: (&str, &[u8]) = ("pad", &[0x5a; 0x2800]);
 
     /// 一般 wad：只抓檔頭與變動的元素，沒變的照搬，整檔吻合清單後換上並刪掉 `.utd`。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_official_wad_downloads_only_changed_elements() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC")], &[]);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC"), PAD], &[]);
         let dest = put(dir.path(), "Data/m.wad", &old);
         fs::write(wad_utd(&dest), b"x").unwrap();
-        let new_elements: [(&str, &[u8]); 3] = [("a", b"AAAA"), ("b", b"bbbb"), ("c", b"CCCC")];
+        let new_elements: [(&str, &[u8]); 4] =
+            [("a", b"AAAA"), ("b", b"bbbb"), ("c", b"CCCC"), PAD];
         let (full, header_len) = wad(&new_elements, &[]);
         let env = wad_env(WAD, &full, header_len);
 
@@ -1382,9 +1399,10 @@ mod tests {
     async fn an_interrupted_wad_download_resumes_from_verified_elements() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC")], &[]);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), ("c", b"CCCC"), PAD], &[]);
         put(dir.path(), "Data/m.wad", &old);
-        let new_elements: [(&str, &[u8]); 3] = [("a", b"aaaa"), ("b", b"BBBB"), ("c", b"cccc")];
+        let new_elements: [(&str, &[u8]); 4] =
+            [("a", b"aaaa"), ("b", b"BBBB"), ("c", b"cccc"), PAD];
         let (full, header_len) = wad(&new_elements, &[]);
         let env = wad_env(WAD, &full, header_len);
         let c_at = header_len + 8;
@@ -1409,6 +1427,7 @@ mod tests {
     async fn a_large_element_resumes_from_its_written_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
+        put(dir.path(), "Data/m.wad", &wad(&[PAD], &[]).0);
         let big = vec![7u8; (RANGE_CHUNK + 1024) as usize];
         let (full, header_len) = wad(&[("big", &big)], &[]);
         let env = wad_env(WAD, &full, header_len);
@@ -1435,18 +1454,61 @@ mod tests {
         assert_eq!(best, total);
     }
 
-    /// 沒有舊檔就全部用 Range 抓。
+    /// 沒有舊檔、舊檔讀不出檔頭、或不超過 10 KiB：整檔下載，不抓檔頭（同官方）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_missing_wad_is_fetched_element_by_element() {
+    async fn a_wad_is_downloaded_whole_unless_a_large_local_copy_has_a_header() {
+        let (padded, padded_header) = wad(&[("a", b"AAAA"), PAD], &[]);
+        let (small, small_header) = wad(&[("a", b"aaaa")], &[]);
+        let (small_old, _) = wad(&[("a", b"AAAA")], &[]);
+        let cases = [
+            ("missing", &padded[..], padded_header, None),
+            (
+                "unreadable",
+                &padded[..],
+                padded_header,
+                Some(&b"not a wad"[..]),
+            ),
+            ("small", &small[..], small_header, Some(&small_old[..])),
+        ];
+        for (case, full, header_len, old) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let inst = install(&dir, InstallSource::Official);
+            if let Some(old) = old {
+                put(dir.path(), "Data/m.wad", old);
+            }
+            let env = wad_env(WAD, full, header_len);
+
+            let (result, _) = run(&inst, &env).await;
+            assert!(result.unwrap().downloaded, "{case}");
+            assert_eq!(
+                env.fetched(),
+                [LIST_URL.to_owned(), WAD_URL.to_owned()],
+                "{case}"
+            );
+            assert_eq!(
+                fs::read(dir.path().join("Data/m.wad")).unwrap(),
+                full,
+                "{case}"
+            );
+        }
+    }
+
+    /// 檔頭路徑連續失敗 7 次（例如 CDN 沒有 `.wad.hdr.gz`）就改抓整檔（同官方）。
+    #[tokio::test(start_paused = true)]
+    async fn a_wad_falls_back_to_the_whole_file_after_seven_element_failures() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
-        let env = wad_env(WAD, &full, header_len);
+        let (old, _) = wad(&[("a", b"AAAA"), PAD], &[]);
+        put(dir.path(), "Data/m.wad", &old);
+        let (full, header_len) = wad(&[("a", b"aaaa"), PAD], &[]);
+        let mut env = wad_env(WAD, &full, header_len);
+        let header_url = format!("{PREFIX}/Data/m.wad.hdr.gz");
+        env.bodies.remove(&header_url);
 
         let (result, _) = run(&inst, &env).await;
         assert!(result.unwrap().downloaded);
-        let range = format!("{WAD_URL} bytes={header_len}-{}", full.len() - 1);
-        assert_eq!(env.fetch_count(&range), 1);
+        assert_eq!(env.fetch_count(&header_url), 7);
+        assert_eq!(env.fetch_count(WAD_URL), 1);
         assert_eq!(fs::read(dir.path().join("Data/m.wad")).unwrap(), full);
     }
 
@@ -1455,9 +1517,9 @@ mod tests {
     async fn a_wad_falls_back_to_a_whole_download_when_ranges_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB")], &[]);
+        let (old, _) = wad(&[("a", b"AAAA"), ("b", b"BBBB"), PAD], &[]);
         put(dir.path(), "Data/m.wad", &old);
-        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"bbbb")], &[]);
+        let (full, header_len) = wad(&[("a", b"AAAA"), ("b", b"bbbb"), PAD], &[]);
         let mut env = wad_env(WAD, &full, header_len);
         env.ranges_ignored = true;
 
@@ -1478,9 +1540,9 @@ mod tests {
     async fn a_wad_that_fails_the_whole_file_crc_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (old, _) = wad(&[("a", b"AAAA")], &[]);
+        let (old, _) = wad(&[("a", b"AAAA"), PAD], &[]);
         put(dir.path(), "Data/m.wad", &old);
-        let (full, header_len) = wad(&[("a", b"aaaa")], &[]);
+        let (full, header_len) = wad(&[("a", b"aaaa"), PAD], &[]);
         let mut env = FakeEnv::new(&[("Base", "Data/m.wad", &full)]);
         let mut list = 1u32.to_le_bytes().to_vec();
         list.extend(schema("Base", &PKG_FIELDS));
@@ -1538,9 +1600,9 @@ mod tests {
     async fn a_corrupt_wad_element_keeps_the_original() {
         let dir = tempfile::tempdir().unwrap();
         let inst = install(&dir, InstallSource::Official);
-        let (old, _) = wad(&[("a", b"AAAA")], &[]);
+        let (old, _) = wad(&[("a", b"AAAA"), PAD], &[]);
         put(dir.path(), "Data/m.wad", &old);
-        let (full, header_len) = wad(&[("a", b"aaaa")], &[]);
+        let (full, header_len) = wad(&[("a", b"aaaa"), PAD], &[]);
         let mut env = wad_env(WAD, &full, header_len);
         let mut bad = full.clone();
         bad[header_len] ^= 1;
@@ -1646,7 +1708,7 @@ mod tests {
             .unwrap();
         let total = env.ranges.load(Ordering::SeqCst);
         println!("ranges: first attempt={after_first} total={total}");
-        let stamp = install_file(&entry, &fetch::temp_path(&dest), &dest).unwrap();
+        let stamp = install_file(&entry, &fetch::temp_path(&dest), &dest, true).unwrap();
         assert_eq!(stamp.0, u64::from(entry.size));
         assert_eq!(file_crc(&dest, u64::MAX).unwrap(), entry.crc);
     }
@@ -1811,7 +1873,7 @@ mod tests {
             let done = AtomicU64::new(0);
             env.fetch(&url, &temp, &done, None).await.unwrap();
             let size = fs::metadata(&temp).unwrap().len();
-            let result = install_file(entry, &temp, &dest);
+            let result = install_file(entry, &temp, &dest, false);
             println!(
                 "{}: downloaded file {size} bytes, done={}, install={result:?}",
                 entry.src,

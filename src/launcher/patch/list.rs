@@ -25,6 +25,8 @@ pub struct FileEntry {
 pub const WAD: u32 = 3;
 /// 動態 wad：本機只有檔頭與遊戲抓過的元素，其餘補零，整檔 CRC 不會吻合清單。
 pub const DYNAMIC_WAD: u32 = 5;
+/// 一般 wad 不超過這個大小就整檔下載（同官方）。
+const WAD_ELEMENTS_MIN: u32 = 0x2800;
 
 impl FileEntry {
     /// 本機存放路徑：`tar` 非空用 `tar`，否則 `src`。
@@ -36,9 +38,12 @@ impl FileEntry {
         }
     }
 
-    /// 一般 wad 且清單有檔頭資料：依檔頭逐元素更新，不整檔下載。
+    /// 超過 10 KiB 的一般 wad 且清單有檔頭資料：可依檔頭逐元素更新（本機舊檔也要讀得出檔頭）。
     pub fn by_elements(&self) -> bool {
-        self.file_type == WAD && self.size != 0 && self.header_size != 0 && self.header_crc != 0
+        self.file_type == WAD
+            && self.size > WAD_ELEMENTS_MIN
+            && self.header_size != 0
+            && self.header_crc != 0
     }
 
     /// 下載的位元組數：動態 wad 只下載壓縮過的檔頭（缺資料時以未壓縮大小估）。
@@ -428,6 +433,20 @@ pub(crate) mod tests {
         ] {
             assert_eq!(missing.expected_crc(), None);
         }
+    }
+
+    /// 10 KiB 以下的一般 wad 整檔下載，超過才依檔頭逐元素更新。
+    #[test]
+    fn only_wads_over_10_kib_update_by_elements() {
+        let wad = |size| FileEntry {
+            file_type: WAD,
+            size,
+            header_size: 100,
+            header_crc: 1,
+            ..FileEntry::default()
+        };
+        assert!(!wad(0x2800).by_elements());
+        assert!(wad(0x2801).by_elements());
     }
 
     fn sample() -> Vec<u8> {

@@ -109,6 +109,11 @@ fn old_elements(file: Option<&mut File>) -> HashMap<String, Element> {
     }
 }
 
+/// 本機舊檔讀得出至少一個元素；讀不出時官方改整檔下載。
+pub fn has_elements(dest: &Path) -> bool {
+    !old_elements(File::open(dest).ok().as_mut()).is_empty()
+}
+
 /// `<dest>.utd`：列出內容有效的元素。
 pub fn utd_path(dest: &Path) -> std::path::PathBuf {
     with_suffix(dest, ".utd")

@@ -198,10 +198,13 @@ pub async fn fetch_range(
 }
 
 /// 驗證下載內容的 CRC 與大小後換上 `dest`，回新檔的 `file_stamp`；失敗時 `dest` 不動。
+///
+/// `by_elements` 表示這次是依檔頭逐元素組成（內容在 `decoded_path`），否則是整檔下載到 `temp`。
 pub fn install_file(
     entry: &FileEntry,
     temp: &Path,
     dest: &Path,
+    by_elements: bool,
 ) -> Result<(u64, u64), PatchFailure> {
     let decoded = decoded_path(dest);
     if entry.file_type == DYNAMIC_WAD {
@@ -210,7 +213,7 @@ pub fn install_file(
         let _ = fs::remove_file(temp);
         return result;
     }
-    if entry.by_elements() {
+    if by_elements {
         // 整檔 CRC 對才換上；不對就整個丟掉，重試時從頭組
         let outcome = verify_and_swap(entry, &decoded, dest);
         let _ = fs::remove_file(&decoded);
@@ -296,7 +299,7 @@ pub(crate) mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"old").unwrap();
         fs::write(&temp, b"new content").unwrap();
-        let stamp = install_file(&entry(1, b"new content"), &temp, &dest).unwrap();
+        let stamp = install_file(&entry(1, b"new content"), &temp, &dest, false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new content");
         assert_eq!(stamp.0, 11);
         assert!(!temp.exists());
@@ -308,7 +311,7 @@ pub(crate) mod tests {
         let dest = dir.path().join("a/b/f.dat");
         let temp = dir.path().join("f.w101tmp");
         fs::write(&temp, b"abc").unwrap();
-        install_file(&entry(1, b"abc"), &temp, &dest).unwrap();
+        install_file(&entry(1, b"abc"), &temp, &dest, false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"abc");
     }
 
@@ -319,7 +322,7 @@ pub(crate) mod tests {
         let temp = temp_path(&dest);
         fs::write(&dest, b"old").unwrap();
         fs::write(&temp, b"corrupted!!").unwrap();
-        let err = install_file(&entry(1, b"new content"), &temp, &dest).unwrap_err();
+        let err = install_file(&entry(1, b"new content"), &temp, &dest, false).unwrap_err();
         assert!(matches!(err, PatchFailure::Download(m) if m.contains("CRC mismatch")));
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert!(!temp.exists());
@@ -332,7 +335,7 @@ pub(crate) mod tests {
         let dest = dir.path().join("f.dat");
         let temp = temp_path(&dest);
         fs::write(&temp, gzip(b"plain bytes")).unwrap();
-        install_file(&entry(4, b"plain bytes"), &temp, &dest).unwrap();
+        install_file(&entry(4, b"plain bytes"), &temp, &dest, false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"plain bytes");
         assert!(!temp.exists());
         assert!(!with_suffix(&dest, ".w101tmp2").exists());
@@ -345,14 +348,14 @@ pub(crate) mod tests {
         let utd = with_suffix(&dest, ".utd");
         fs::write(&utd, b"x").unwrap();
         fs::write(temp_path(&dest), b"wad").unwrap();
-        install_file(&entry(3, b"wad"), &temp_path(&dest), &dest).unwrap();
+        install_file(&entry(3, b"wad"), &temp_path(&dest), &dest, false).unwrap();
         assert!(!utd.exists());
 
         let other = dir.path().join("g.dat");
         let other_utd = with_suffix(&other, ".utd");
         fs::write(&other_utd, b"x").unwrap();
         fs::write(temp_path(&other), b"abc").unwrap();
-        install_file(&entry(1, b"abc"), &temp_path(&other), &other).unwrap();
+        install_file(&entry(1, b"abc"), &temp_path(&other), &other, false).unwrap();
         assert!(other_utd.exists());
     }
 
@@ -363,7 +366,7 @@ pub(crate) mod tests {
         let temp = temp_path(&dest);
         fs::write(&dest, b"old").unwrap();
         fs::write(&temp, b"definitely not gzip").unwrap();
-        let err = install_file(&entry(4, b"plain bytes"), &temp, &dest).unwrap_err();
+        let err = install_file(&entry(4, b"plain bytes"), &temp, &dest, false).unwrap_err();
         assert!(matches!(err, PatchFailure::Download(m) if m.contains("gunzip")));
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert!(!temp.exists());
@@ -377,7 +380,7 @@ pub(crate) mod tests {
         let temp = temp_path(&dest);
         fs::write(&dest, b"old").unwrap();
         fs::write(&temp, gzip(&vec![0u8; 100_000])).unwrap();
-        let err = install_file(&entry(4, b"tiny"), &temp, &dest).unwrap_err();
+        let err = install_file(&entry(4, b"tiny"), &temp, &dest, false).unwrap_err();
         assert!(matches!(err, PatchFailure::Download(m) if m.contains("CRC mismatch")));
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert!(!with_suffix(&dest, ".w101tmp2").exists());
