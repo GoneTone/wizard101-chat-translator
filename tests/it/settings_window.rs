@@ -173,7 +173,7 @@ fn the_model_list_wraps_all_rows_together() {
             ram: 0,
             all_on_gpu: true,
             mtp: false,
-            engine: "b11871-cpu".into(),
+            engine: "b12969-cpu".into(),
             prompt_cache_mib: 8192,
         });
         s.models = vec![a, b];
@@ -1549,7 +1549,7 @@ fn the_over_capacity_list_says_which_sizes_were_measured() {
         ram: 7 * GB,
         all_on_gpu: false,
         mtp: false,
-        engine: "b11871-cpu".into(),
+        engine: "b12969-cpu".into(),
         prompt_cache_mib: 8192,
     });
     run(&mut h);

@@ -645,7 +645,7 @@ mod local_install {
         }
     }
 
-    /// 六個推薦都查好、硬體量得到；引擎已就緒。
+    /// 所有推薦都查好、硬體量得到；引擎已就緒。
     fn ready_snapshot() -> Snapshot {
         let mut s = Snapshot {
             engine: EngineState::Ready(EngineInstall {

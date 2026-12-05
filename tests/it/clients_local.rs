@@ -40,7 +40,7 @@ async fn hub(fail: bool) -> Hub {
     let global = global_hub().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
-    add_engine(&root, "b11871");
+    add_engine(&root, "b12969");
     add_model(&root, "m1", false);
     add_model(&root, "m2", false);
     std::fs::remove_file(store::models_dir(&root).join("m2/model-Q4_K_M.gguf")).unwrap();

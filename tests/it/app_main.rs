@@ -1385,7 +1385,7 @@ fn apply_settings_saves_rebinds_and_reregisters() {
 /// 接上假的本地模型 hub 並讓 m1 跑起來。
 fn with_running_local(l: &mut Live) -> Launches {
     let root = l.dir.path().join("local");
-    add_engine(&root, "b11871");
+    add_engine(&root, "b12969");
     add_model(&root, "m1", false);
     let (hub, launches) = fake_hub(root, l._rt.handle().clone(), false);
     let ensure = {

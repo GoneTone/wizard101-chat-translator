@@ -952,23 +952,23 @@ mod page {
         };
         let mut snap = Snapshot {
             engine: EngineState::Ready(EngineInstall {
-                build: "b11871".into(),
+                build: "b12969".into(),
                 variant: Variant::Vulkan,
             }),
-            builds: Some(Ok(vec![build("b11880"), build("b11871")])),
+            builds: Some(Ok(vec![build("b12978"), build("b12969")])),
             ..Default::default()
         };
         snap.hardware.gpu = None;
         let mut h = pane_harness(snap, vec![]);
         assert!(has_label(
             &h,
-            &t("local.engine.new_build", &[("tag", "b11880")])
+            &t("local.engine.new_build", &[("tag", "b12978")])
         ));
         click(&mut h, Role::Button, &tr("local.engine.update"));
         let sent = commands(|s: &State| &s.env, &h);
         assert!(matches!(
             sent.last(),
-            Some(Command::InstallEngine { build: Some(b), variant: Some(Variant::Vulkan) }) if b == "b11880"
+            Some(Command::InstallEngine { build: Some(b), variant: Some(Variant::Vulkan) }) if b == "b12978"
         ));
     }
 
@@ -988,10 +988,10 @@ mod page {
         };
         Snapshot {
             engine: EngineState::Ready(EngineInstall {
-                build: "b11871".into(),
+                build: "b12969".into(),
                 variant: Variant::Vulkan,
             }),
-            builds: Some(Ok(vec![build("b11880"), build("b11871")])),
+            builds: Some(Ok(vec![build("b12978"), build("b12969")])),
             ..Default::default()
         }
     }
@@ -1038,7 +1038,7 @@ mod page {
         click(&mut h, Role::Button, &install);
         assert!(matches!(
             last(&h),
-            Some(Command::InstallEngine { build: Some(b), variant: Some(Variant::Cpu) }) if b == "b11871"
+            Some(Command::InstallEngine { build: Some(b), variant: Some(Variant::Cpu) }) if b == "b12969"
         ));
     }
 
@@ -1047,11 +1047,11 @@ mod page {
     fn updating_after_picking_a_build_follows_the_new_install() {
         let mut h = pane_harness(ready_engine(), vec![]);
         click(&mut h, Role::ComboBox, &tr("local.engine.version"));
-        click(&mut h, Role::Button, "b11871 (2026-10-26)");
+        click(&mut h, Role::Button, "b12969 (2026-10-26)");
         click(&mut h, Role::Button, &tr("local.engine.update"));
         let mut snap = ready_engine();
         snap.engine = EngineState::Ready(EngineInstall {
-            build: "b11880".into(),
+            build: "b12978".into(),
             variant: Variant::Vulkan,
         });
         *h.state().env.snapshot.borrow_mut() = snap;
@@ -1064,17 +1064,17 @@ mod page {
     fn automatic_variants_are_left_to_the_hub() {
         let mut snap = ready_engine();
         snap.engine = EngineState::Ready(EngineInstall {
-            build: "b11871".into(),
+            build: "b12969".into(),
             variant: Variant::Cpu,
         });
         snap.builds = Some(Ok(vec![
             Build {
-                tag: "b11880".into(),
+                tag: "b12978".into(),
                 published: "2026-10-26T00:00:00Z".into(),
                 variants: vec![(Variant::Vulkan, vec![])],
             },
             Build {
-                tag: "b11871".into(),
+                tag: "b12969".into(),
                 published: "2026-10-25T00:00:00Z".into(),
                 variants: vec![(Variant::Cpu, vec![])],
             },
@@ -1090,7 +1090,7 @@ mod page {
         click(&mut h, Role::Button, &tr("local.engine.update"));
         assert!(matches!(
             last(&h),
-            Some(Command::InstallEngine { build: Some(b), variant: None }) if b == "b11880"
+            Some(Command::InstallEngine { build: Some(b), variant: None }) if b == "b12978"
         ));
 
         // 沒裝過、變體是「自動」：交給 hub 依實際要裝的 build 挑
@@ -1170,7 +1170,7 @@ mod page {
             ram: 2 * G,
             all_on_gpu: true,
             mtp: false,
-            engine: "b11871-cpu".into(),
+            engine: "b12969-cpu".into(),
             prompt_cache_mib: 8192,
         });
         let mut snap = snapshot(vec![m]);
@@ -1204,7 +1204,7 @@ mod page {
             ram: 5 * G,
             all_on_gpu: true,
             mtp: false,
-            engine: "b11871-vulkan".into(),
+            engine: "b12969-vulkan".into(),
             prompt_cache_mib: 8192,
         });
         let mut snap = snapshot(vec![m]);
@@ -1299,7 +1299,7 @@ mod page {
         let installing = |done, extracting| {
             let mut snap = ready_engine();
             snap.engine = EngineState::Installing {
-                build: "b11880".into(),
+                build: "b12978".into(),
                 done,
                 total: 2 * G,
                 extracting,
