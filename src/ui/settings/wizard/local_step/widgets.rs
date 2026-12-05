@@ -12,7 +12,7 @@ use crate::ui::settings::quant_table::{combined, fraction};
 use crate::ui::settings::theme;
 use crate::ui::settings::widgets::{self, hint, progress_bar};
 
-/// 六個推薦裡查好的依 `wizard_pick` 挑一個，用該 repo 的自動挑選；等級不明的排最後。
+/// 推薦裡查好的依 `wizard_pick` 挑一個，用該 repo 的自動挑選；等級不明的排最後。
 pub(super) fn default_selection(snapshot: &Snapshot) -> Option<Selection> {
     let rated: Vec<_> = RECOMMENDED
         .iter()

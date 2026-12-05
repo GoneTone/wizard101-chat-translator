@@ -53,7 +53,7 @@ pub fn wizard_pick<'a>(fits: &[(&'a Recommended, Fit)]) -> Option<&'a Recommende
 mod tests {
     use super::*;
 
-    /// 七個推薦都 Smooth 時，精靈跳過高階、回 Gemma 4 12B QAT。
+    /// 所有推薦都 Smooth 時，精靈跳過高階、回 Gemma 4 12B QAT。
     #[test]
     fn wizard_skips_high_end_models() {
         let all: Vec<_> = RECOMMENDED.iter().map(|r| (r, Fit::Smooth)).collect();
