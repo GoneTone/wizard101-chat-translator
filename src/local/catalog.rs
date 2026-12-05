@@ -35,6 +35,10 @@ pub const RECOMMENDED: &[Recommended] = &[
         repo: "unsloth/Qwen3.8-27B-GGUF",
         wizard: false,
     },
+    Recommended {
+        repo: "unsloth/Qwen4-35B-A3B-GGUF",
+        wizard: false,
+    },
 ];
 
 /// 精靈用：只看 `wizard` 項目，挑 `Fit` 最好、同等級取順序最後者。
@@ -49,7 +53,7 @@ pub fn wizard_pick<'a>(fits: &[(&'a Recommended, Fit)]) -> Option<&'a Recommende
 mod tests {
     use super::*;
 
-    /// 六個推薦都 Smooth 時，精靈跳過高階、回 Gemma 4 12B QAT。
+    /// 七個推薦都 Smooth 時，精靈跳過高階、回 Gemma 4 12B QAT。
     #[test]
     fn wizard_skips_high_end_models() {
         let all: Vec<_> = RECOMMENDED.iter().map(|r| (r, Fit::Smooth)).collect();
@@ -81,5 +85,26 @@ mod tests {
             (&RECOMMENDED[3], Fit::Offload),
         ];
         assert_eq!(wizard_pick(&fits).unwrap().repo, "unsloth/Qwen3.5-4B-GGUF");
+    }
+
+    /// 內顯大 RAM 時 MoE 是 Offload，精靈仍不挑高階模型。
+    #[test]
+    fn wizard_skips_high_end_moe_offload() {
+        assert!(
+            RECOMMENDED
+                .iter()
+                .any(|r| r.repo == "unsloth/Qwen4-35B-A3B-GGUF" && !r.wizard)
+        );
+        let fits: Vec<_> = RECOMMENDED
+            .iter()
+            .map(|r| {
+                let moe = r.repo.contains("-A4B-") || r.repo.contains("-A3B-");
+                (r, if moe { Fit::Offload } else { Fit::Slow })
+            })
+            .collect();
+        assert_eq!(
+            wizard_pick(&fits).unwrap().repo,
+            "unsloth/gemma-4-12B-it-qat-GGUF"
+        );
     }
 }
