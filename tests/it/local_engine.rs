@@ -19,14 +19,14 @@ fn asset(name: &str) -> Value {
 
 fn fixture() -> Value {
     json!([
-        {"tag_name": "b11871", "published_at": "2026-10-01T00:00:00Z", "prerelease": true, "assets": [
-            asset("llama-b11871-bin-win-cuda-13.4-x64.zip"),
-            asset("llama-b11871-bin-win-cpu-x64.zip"),
+        {"tag_name": "b12969", "published_at": "2026-10-01T00:00:00Z", "prerelease": true, "assets": [
+            asset("llama-b12969-bin-win-cuda-13.4-x64.zip"),
+            asset("llama-b12969-bin-win-cpu-x64.zip"),
             asset("cudart-llama-bin-win-cuda-13.4-x64.zip"),
-            asset("llama-b11871-bin-win-vulkan-x64.zip"),
-            asset("llama-b11871-bin-macos-arm64.zip")]},
+            asset("llama-b12969-bin-win-vulkan-x64.zip"),
+            asset("llama-b12969-bin-macos-arm64.zip")]},
         {"tag_name": "v0.7.0", "assets": [asset("source.zip")]},
-        {"tag_name": "b11000", "assets": [asset("llama-b11000-bin-win-cpu-x64.zip")]}
+        {"tag_name": "b12968", "assets": [asset("llama-b12968-bin-win-cpu-x64.zip")]}
     ])
 }
 
@@ -46,7 +46,7 @@ fn parse_releases_keeps_windows_builds_only() {
 
 #[test]
 fn builds_older_than_the_minimum_are_hidden() {
-    assert!(parse_releases(&fixture()).iter().all(|b| b.tag != "b11000"));
+    assert!(parse_releases(&fixture()).iter().all(|b| b.tag != "b12968"));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn variant_serializes_as_a_string() {
 fn auto_variant_prefers_cuda_the_nvidia_driver_supports() {
     let mut json = fixture();
     let assets = json[0]["assets"].as_array_mut().unwrap();
-    assets.push(asset("llama-b11871-bin-win-cuda-12.4-x64.zip"));
+    assets.push(asset("llama-b12969-bin-win-cuda-12.4-x64.zip"));
     assets.push(asset("cudart-llama-bin-win-cuda-12.4-x64.zip"));
     let builds = parse_releases(&json);
     let build = Some(&builds[0]);
@@ -115,7 +115,7 @@ fn make_dir(root: &Path, i: &EngineInstall) {
 #[test]
 fn rollback_restores_the_previous_build() {
     let root = tempfile::tempdir().unwrap();
-    let (a, b) = (inst("b11871"), inst("b11872"));
+    let (a, b) = (inst("b12969"), inst("b12970"));
     make_dir(root.path(), &a);
     make_dir(root.path(), &b);
     activate(root.path(), a.clone()).unwrap();
@@ -136,7 +136,7 @@ fn rollback_restores_the_previous_build() {
 #[test]
 fn confirm_deletes_the_previous_build() {
     let root = tempfile::tempdir().unwrap();
-    let (a, b) = (inst("b11871"), inst("b11872"));
+    let (a, b) = (inst("b12969"), inst("b12970"));
     make_dir(root.path(), &a);
     make_dir(root.path(), &b);
     activate(root.path(), a.clone()).unwrap();
@@ -156,7 +156,7 @@ fn confirm_deletes_the_previous_build() {
 #[test]
 fn switching_again_before_confirming_keeps_the_confirmed_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let (a, b, c) = (inst("b11871"), inst("b11872"), inst("b11873"));
+    let (a, b, c) = (inst("b12969"), inst("b12970"), inst("b12971"));
     for i in [&a, &b, &c] {
         make_dir(root.path(), i);
     }
@@ -181,7 +181,7 @@ fn switching_again_before_confirming_keeps_the_confirmed_fallback() {
 #[test]
 fn reinstalling_the_unconfirmed_build_keeps_it() {
     let root = tempfile::tempdir().unwrap();
-    let (a, b) = (inst("b11871"), inst("b11872"));
+    let (a, b) = (inst("b12969"), inst("b12970"));
     make_dir(root.path(), &a);
     make_dir(root.path(), &b);
     activate(root.path(), a.clone()).unwrap();
@@ -230,12 +230,12 @@ async fn install_cpu(
 ) -> Result<EngineInstall, String> {
     let a = serve(
         server,
-        "llama-b11871-bin-win-cpu-x64.zip",
+        "llama-b12969-bin-win-cpu-x64.zip",
         zip_bytes(entries),
     )
     .await;
     let build = Build {
-        tag: "b11871".into(),
+        tag: "b12969".into(),
         published: String::new(),
         variants: vec![(Variant::Cpu, vec![a])],
     };
@@ -268,7 +268,7 @@ async fn progress_covers_every_zip_of_the_variant() {
     let root = tempfile::tempdir().unwrap();
     let main = serve(
         &server,
-        "llama-b11871-bin-win-cuda-13.4-x64.zip",
+        "llama-b12969-bin-win-cuda-13.4-x64.zip",
         zip_bytes(&["llama-server.exe"]),
     )
     .await;
@@ -292,7 +292,7 @@ async fn progress_covers_every_zip_of_the_variant() {
     let total = main.size + runtime.size;
     let cuda = Variant::Cuda("13.4".into());
     let build = Build {
-        tag: "b11871".into(),
+        tag: "b12969".into(),
         published: String::new(),
         variants: vec![(cuda.clone(), vec![main, runtime])],
     };
@@ -334,14 +334,14 @@ async fn a_zip_slip_entry_fails_the_install_and_leaves_nothing() {
     assert!(r.is_err(), "{r:?}");
     assert!(!root.path().join("llama/evil.txt").exists());
     assert!(!root.path().join("evil.txt").exists());
-    assert!(!root.path().join("llama/b11871-cpu").exists());
-    assert!(!root.path().join("llama/b11871-cpu.tmp").exists());
+    assert!(!root.path().join("llama/b12969-cpu").exists());
+    assert!(!root.path().join("llama/b12969-cpu.tmp").exists());
 }
 
 #[test]
 fn rollback_without_a_different_previous_keeps_everything() {
     let root = tempfile::tempdir().unwrap();
-    let a = inst("b11871");
+    let a = inst("b12969");
     make_dir(root.path(), &a);
     activate(root.path(), a.clone()).unwrap();
     let want = ActiveFile {
@@ -378,12 +378,12 @@ async fn a_cancelled_install_leaves_nothing() {
     let root = tempfile::tempdir().unwrap();
     let a = serve(
         &server,
-        "llama-b11871-bin-win-cpu-x64.zip",
+        "llama-b12969-bin-win-cpu-x64.zip",
         zip_bytes(&["bin/llama-server.exe"]),
     )
     .await;
     let build = Build {
-        tag: "b11871".into(),
+        tag: "b12969".into(),
         published: String::new(),
         variants: vec![(Variant::Cpu, vec![a])],
     };
@@ -399,6 +399,6 @@ async fn a_cancelled_install_leaves_nothing() {
     )
     .await;
     assert!(r.is_err());
-    assert!(!root.path().join("llama/b11871-cpu").exists());
-    assert!(!root.path().join("llama/b11871-cpu.tmp").exists());
+    assert!(!root.path().join("llama/b12969-cpu").exists());
+    assert!(!root.path().join("llama/b12969-cpu.tmp").exists());
 }

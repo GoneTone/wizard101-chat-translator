@@ -21,8 +21,8 @@ use crate::util::write_atomic;
 
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30";
-/// 最低支援的 llama.cpp build 編號（`b11871`）。
-pub const MIN_BUILD: u32 = 11871;
+/// 最低支援的 llama.cpp build 編號（`b12969`，Qwen4 從這版起才能載入）。
+pub const MIN_BUILD: u32 = 12969;
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^b(\d+)$").unwrap());
 static ENGINE_ZIP: LazyLock<Regex> = LazyLock::new(|| {

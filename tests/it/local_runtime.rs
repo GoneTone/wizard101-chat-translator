@@ -266,7 +266,7 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 fn engine_and_model(with_mtp: bool) -> impl FnOnce(&Path) {
     move |root| {
-        add_engine(root, "b11871");
+        add_engine(root, "b12969");
         add_model(root, "m1", with_mtp);
     }
 }
@@ -298,22 +298,22 @@ async fn mtp_failure_retries_without_mtp() {
 async fn unconfirmed_engine_rolls_back_on_failure() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
-            add_engine(root, "b11872");
+            add_engine(root, "b12969");
+            add_engine(root, "b12970");
             add_model(root, "m1", false);
         },
-        |p| p.exe.to_string_lossy().contains("b11872"),
+        |p| p.exe.to_string_lossy().contains("b12970"),
     )
     .await;
     f.local.ensure("m1").await.unwrap();
     let active = engine::read_active(&f.root);
     let previous = active.current.unwrap();
-    assert_eq!(previous.build, "b11871");
+    assert_eq!(previous.build, "b12969");
     assert_eq!(f.local.snapshot().engine, EngineState::Ready(previous));
     assert_eq!(active.previous, None);
     let plans = f.plans();
     assert_eq!(plans.len(), 2);
-    assert!(plans[1].exe.to_string_lossy().contains("b11871"));
+    assert!(plans[1].exe.to_string_lossy().contains("b12969"));
 }
 
 /// 啟動一直失敗時回傳原文錯誤，連續兩次後不再嘗試。
@@ -341,7 +341,7 @@ async fn apply_config_stops_models_no_slot_uses() {
 async fn release_unused_keeps_configured_models_and_the_one_under_test() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             for id in ["m1", "m2", "m3"] {
                 add_model(root, id, false);
             }
@@ -416,7 +416,7 @@ fn tiny_gguf() -> Vec<u8> {
 /// 查詢 repo 後下載：先寫清單、下載完成後列為完整模型。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_then_download_installs_the_model() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     let body = tiny_gguf();
     Mock::given(method("GET"))
         .and(path("/api/models/org/Model-GGUF/tree/main"))
@@ -501,7 +501,7 @@ async fn unexpected_exit_restarts_once_then_stays_failed() {
 /// 模型還沒下載完時的 ensure 不算失敗，下載完就能直接啟動。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ensure_before_download_does_not_count_as_failure() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     for _ in 0..3 {
         let err = f.local.ensure("m1").await.unwrap_err();
         assert!(err.contains("not downloaded"), "{err}");
@@ -556,7 +556,7 @@ async fn apply_config_reloads_a_server_that_is_still_loading() {
 async fn preload_starts_models_one_after_another() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m1", false);
             add_model(root, "m2", false);
         },
@@ -583,7 +583,7 @@ async fn preload_starts_models_one_after_another() {
 async fn preload_skips_local_services_no_slot_uses() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m1", false);
             add_model(root, "m2", false);
         },
@@ -620,7 +620,7 @@ async fn ensure_after_shutdown_starts_nothing() {
 async fn shutdown_stops_the_preload_queue() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m1", false);
             add_model(root, "m2", false);
         },
@@ -726,7 +726,7 @@ fn download(choice: usize) -> Command {
 /// 取消後為 Paused，按繼續下載可完成。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_pauses_and_resume_completes() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     mount_repo(&f.hf, &[("model-Q4_K_M.gguf", tiny_gguf())]).await;
     query(&f).await;
     let stall = stall_next_download(&f.hf, "model-Q4_K_M.gguf").await;
@@ -752,7 +752,7 @@ async fn cancel_pauses_and_resume_completes() {
 /// 搜尋途中換了關鍵字：晚回來的舊搜尋不蓋掉新搜尋的結果。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_search_does_not_replace_the_newer_one() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     let hits = |id: &str| json!([{"id": id, "downloads": 1}]);
     Mock::given(method("GET"))
         .and(path("/api/models"))
@@ -785,7 +785,7 @@ async fn a_late_search_does_not_replace_the_newer_one() {
 /// 載入更多把下一頁接在後面；連按時同一頁只抓一次，最後一頁之後沒有下一頁。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_more_appends_the_next_page_once() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     let next = format!("{}/api/models?cursor=2", f.hf.uri());
     Mock::given(method("GET"))
         .and(path("/api/models"))
@@ -833,7 +833,7 @@ async fn search_more_appends_the_next_page_once() {
 /// 讀過的 GGUF 檔頭存在磁碟上：再查同一個檔案不必再下載檔頭。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_header_is_reused_without_downloading_it_again() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     let body = tiny_gguf();
     let tree = json!([{
         "type": "file",
@@ -870,7 +870,7 @@ async fn a_read_header_is_reused_without_downloading_it_again() {
 /// 下載途中刪除：先停下載放開檔案，資料夾刪得掉。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_during_download_removes_the_folder() {
-    let f = fixture(|root| drop(add_engine(root, "b11871")), |_| false).await;
+    let f = fixture(|root| drop(add_engine(root, "b12969")), |_| false).await;
     mount_repo(&f.hf, &[("model-Q4_K_M.gguf", tiny_gguf())]).await;
     query(&f).await;
     let stall = stall_next_download(&f.hf, "model-Q4_K_M.gguf").await;
@@ -896,7 +896,7 @@ fn engine_zip(exe: &[u8]) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 
-/// 掛上 b11871 的 releases 列表（延遲 `delay` 回應）與引擎 zip。
+/// 掛上 b12969 的 releases 列表（延遲 `delay` 回應）與引擎 zip。
 async fn mount_engine(hf: &MockServer, delay: Duration) {
     mount_engine_zip(hf, delay, engine_zip(b"")).await;
 }
@@ -906,7 +906,7 @@ async fn mount_engine_zip(hf: &MockServer, delay: Duration, zip: Vec<u8>) {
     let assets: Vec<Value> = variants
         .iter()
         .map(|v| {
-            let name = format!("llama-b11871-bin-win-{v}-x64.zip");
+            let name = format!("llama-b12969-bin-win-{v}-x64.zip");
             json!({"name": name, "size": zip.len(), "browser_download_url": format!("{}/{name}", hf.uri())})
         })
         .collect();
@@ -915,7 +915,7 @@ async fn mount_engine_zip(hf: &MockServer, delay: Duration, zip: Vec<u8>) {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!([
-                    {"tag_name": "b11871", "published_at": "2026-10-25T00:00:00Z", "assets": assets}
+                    {"tag_name": "b12969", "published_at": "2026-10-25T00:00:00Z", "assets": assets}
                 ]))
                 .set_delay(delay),
         )
@@ -923,7 +923,7 @@ async fn mount_engine_zip(hf: &MockServer, delay: Duration, zip: Vec<u8>) {
         .await;
     for v in variants {
         Mock::given(method("GET"))
-            .and(path(format!("/llama-b11871-bin-win-{v}-x64.zip")))
+            .and(path(format!("/llama-b12969-bin-win-{v}-x64.zip")))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
             .mount(hf)
             .await;
@@ -1114,7 +1114,7 @@ async fn delete_while_starting_kills_the_process_first() {
 async fn ensure_during_engine_removal_is_stopped() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m0", false);
             add_model(root, "m1", false);
         },
@@ -1136,7 +1136,7 @@ async fn ensure_during_engine_removal_is_stopped() {
     let ids: Vec<String> = f.plans().into_iter().map(|p| p.model_id).collect();
     assert_eq!(ids, ["m0"]);
     let install = EngineInstall {
-        build: "b11871".into(),
+        build: "b12969".into(),
         variant: Variant::Cpu,
     };
     assert!(!engine::engine_dir(&f.root, &install).exists());
@@ -1145,7 +1145,7 @@ async fn ensure_during_engine_removal_is_stopped() {
     })
     .await;
     *f.shared.launch_delay.lock().unwrap() = Duration::ZERO;
-    add_engine(&f.root, "b11871");
+    add_engine(&f.root, "b12969");
     f.local.ensure("m1").await.unwrap();
 }
 
@@ -1235,7 +1235,7 @@ async fn a_good_start_forgets_an_earlier_start_failure() {
 async fn overlapping_starts_keep_the_banner_until_the_last_one() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m1", false);
             add_model(root, "m2", false);
         },
@@ -1406,7 +1406,7 @@ async fn a_ready_server_records_what_it_used() {
         ram: G,
         all_on_gpu: true,
         mtp: true,
-        engine: "b11871-cpu".into(),
+        engine: "b12969-cpu".into(),
         prompt_cache_mib: 8192,
     });
     assert_eq!(store::list(&f.root)[0].manifest.measured, want);
@@ -1599,7 +1599,7 @@ async fn repo_ratings_follow_measurements() {
     let id = store::model_id(REPO, "Q4_K_M");
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, &store::model_id(REPO, "Q4_K_M"), true);
         },
         |_| false,
@@ -1755,7 +1755,7 @@ async fn engine_removal_waits_for_a_running_measurement() {
 async fn engine_folders_in_use_are_not_deleted() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             for id in ["m0", "m1", "m2"] {
                 add_model(root, id, false);
             }
@@ -1765,7 +1765,7 @@ async fn engine_folders_in_use_are_not_deleted() {
     .await;
     let old = engine::read_active(&f.root).current.unwrap();
     f.local.ensure("m0").await.unwrap();
-    let new = add_engine(&f.root, "b11872");
+    let new = add_engine(&f.root, "b12970");
     f.local.ensure("m2").await.unwrap();
     assert!(engine::engine_dir(&f.root, &old).exists());
     assert_eq!(engine::read_active(&f.root).previous, Some(old.clone()));
@@ -1835,7 +1835,7 @@ async fn a_slow_stop_does_not_block_snapshots() {
 async fn a_start_still_launching_keeps_its_engine_folder() {
     let f = fixture(
         |root| {
-            add_engine(root, "b11871");
+            add_engine(root, "b12969");
             add_model(root, "m0", false);
             add_model(root, "m2", false);
         },
@@ -1848,7 +1848,7 @@ async fn a_start_still_launching_keeps_its_engine_folder() {
     let slow = tokio::spawn(async move { local.ensure("m0").await });
     wait_for("m0 launching", || f.plans().len() == 1).await;
     *f.shared.launch_delay.lock().unwrap() = Duration::ZERO;
-    add_engine(&f.root, "b11872");
+    add_engine(&f.root, "b12970");
     f.local.ensure("m2").await.unwrap();
     assert!(engine::engine_dir(&f.root, &old).exists());
     assert_eq!(engine::read_active(&f.root).previous, Some(old));
