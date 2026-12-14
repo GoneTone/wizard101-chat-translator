@@ -52,7 +52,7 @@ zeroize = "1.9.1"
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
 tempfile = "3.27.0"
 tokio = { version = "1.53.3", features = ["net", "io-util", "rt-multi-thread", "macros", "time", "test-util"] }
 winit = { version = "0.30.13", default-features = false }
